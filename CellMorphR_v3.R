@@ -33,7 +33,7 @@ library(scales)
 if (!exists("%||%", mode = "function")) `%||%` <- function(a, b) if (!is.null(a)) a else b
 
 # Single source of truth for the app version (navbar, hero, footer, session files)
-APP_VERSION <- "3.11.0"
+APP_VERSION <- "3.12.0"
 
 # Attempt to load optional packages
 has_lme4     <- requireNamespace("lme4", quietly = TRUE)
@@ -956,6 +956,99 @@ wrap_axis_labels <- function(labels, width = 18) {
   vapply(as.character(labels), function(z) paste(strwrap(z, width = width), collapse = "\n"), character(1))
 }
 
+# =============================================================================
+# DISPLAY NAMES WITHOUT UNDERSCORES (3.12.0)
+# Sample and column names often use underscores ("Phage_MOI_0.1", "Time_min").
+# despace_plot() shows them as spaces everywhere a figure prints text -- legend
+# and axis labels, facet strips, titles and axis titles -- WITHOUT renaming the
+# data, so colour maps, filters and Split Condition keep working on the real
+# names. Scales are cloned, never modified in place, because a reactive's cached
+# plot shares them.
+# =============================================================================
+despace <- function(x) {
+  if (is.null(x)) return(x)
+  if (is.factor(x)) x <- as.character(x)
+  if (!is.character(x)) return(x)
+  gsub("_", " ", x, fixed = TRUE)
+}
+despace_plot <- function(p, width = 24) {
+  if (inherits(p, "patchwork")) {
+    if (!is.null(p$patches$plots))
+      p$patches$plots <- lapply(p$patches$plots, function(q) if (inherits(q, "ggplot")) despace_plot(q, width) else q)
+    for (f in c("title", "subtitle", "caption"))
+      if (is.character(p$patches$annotation[[f]])) p$patches$annotation[[f]] <- despace(p$patches$annotation[[f]])
+  }
+  if (!inherits(p, "ggplot")) return(p)
+  # wrap_all: a scale that had default labels is also wrapped at `width`, as
+  # wrap_legend_labels() would have done; otherwise only labels this changes.
+  relabel <- function(orig, wrap_all = FALSE) {
+    force(orig); force(wrap_all)
+    function(x) {
+      y <- if (is.function(orig)) orig(x) else if (is.character(orig)) orig else as.character(x)
+      if (!is.character(y)) return(y)
+      y2 <- despace(y)
+      redo <- if (wrap_all) rep(TRUE, length(y2)) else y2 != y
+      redo[is.na(redo)] <- FALSE
+      y2[redo] <- vapply(y2[redo], function(z) paste(strwrap(gsub("\n", " ", z, fixed = TRUE), width), collapse = "\n"), character(1))
+      if (!is.null(names(y))) names(y2) <- names(y)
+      y2
+    }
+  }
+  try({
+    if (length(p$scales$scales)) {
+      sl <- p$scales$clone()
+      for (i in seq_along(sl$scales)) {
+        sc <- sl$scales[[i]]; sc2 <- NULL
+        if (inherits(sc, "ScaleDiscrete")) {
+          sc2 <- sc$clone()
+          lab <- sc$labels
+          sc2$labels <- if (inherits(lab, "waiver")) relabel(NULL, wrap_all = TRUE) else relabel(lab)
+        }
+        if (is.character(sc$name) && any(grepl("_", sc$name, fixed = TRUE))) { if (is.null(sc2)) sc2 <- sc$clone(); sc2$name <- despace(sc$name) }
+        if (!is.null(sc2)) sl$scales[[i]] <- sc2
+      }
+      p$scales <- sl
+    }
+  }, silent = TRUE)
+  # Discrete aesthetics with no scale on the plot yet get one, with the same
+  # defaults, so their labels can be shown without underscores too.
+  add_scale <- list(x = function(f) scale_x_discrete(labels = f), y = function(f) scale_y_discrete(labels = f),
+                    colour = function(f) scale_colour_discrete(labels = f), fill = function(f) scale_fill_discrete(labels = f),
+                    shape = function(f) scale_shape_discrete(labels = f), linetype = function(f) scale_linetype_discrete(labels = f))
+  for (a in names(add_scale)) {
+    has <- tryCatch(!is.null(p$scales$get_scales(a)), error = function(e) TRUE)
+    if (has) next
+    disc <- FALSE
+    maps <- c(list(list(m = p$mapping[[a]], d = p$data)),
+              lapply(p$layers, function(l) list(
+                m = l$mapping[[a]] %||% (if (isTRUE(l$inherit.aes)) p$mapping[[a]] else NULL),
+                d = if (is.data.frame(l$data) && nrow(l$data) > 0) l$data else p$data)))
+    for (mm in maps) {
+      if (is.null(mm$m) || !is.data.frame(mm$d) || nrow(mm$d) == 0) next
+      v <- tryCatch(rlang::eval_tidy(mm$m, mm$d), error = function(e) NULL)
+      if (is.character(v) || is.factor(v)) { disc <- any(grepl("_", as.character(v), fixed = TRUE)); break }
+      if (!is.null(v)) break
+    }
+    if (disc) p <- tryCatch(p + add_scale[[a]](relabel(NULL)), error = function(e) p)
+  }
+  # Facet strips.
+  try({
+    fc <- p$facet
+    if (!is.null(fc$params$labeller)) {
+      orig <- fc$params$labeller
+      of <- if (is.character(orig)) getExportedValue("ggplot2", orig) else orig
+      nl <- function(labels) lapply(of(labels), despace)
+      p$facet <- ggproto(NULL, fc, params = modifyList(fc$params, list(labeller = nl)))
+    }
+  }, silent = TRUE)
+  # Titles, axis titles and legend titles (including ones ggplot derives from
+  # column names, such as "Time_min").
+  gl <- tryCatch(ggplot2::get_labs(p), error = function(e) p$labels)
+  upd <- Filter(function(v) is.character(v) && length(v) == 1 && grepl("_", v, fixed = TRUE), gl)
+  if (length(upd)) p <- tryCatch(p + do.call(labs, lapply(upd, despace)), error = function(e) p)
+  p
+}
+
 make_significance_label <- function(p) {
   ifelse(is.na(p), "NA",
     ifelse(p < 0.001, "***",
@@ -1078,6 +1171,10 @@ compute_sig_table <- function(rs, pairs_list, times, sig_yvar = "median_val",
                               unit_label = NULL) {
   sig_annot <- data.frame(Time_min = numeric(), y_pos = numeric(), p_raw = numeric(),
                           Cond1 = character(), Cond2 = character(), stringsAsFactors = FALSE)
+  # Every test behind the brackets, before any display truncation, with the
+  # numbers a reader needs (3.12.0). Row i of `full` is row i of sig_annot
+  # until the display filters below run.
+  full <- list()
   underpowered <- FALSE
   wilcox_impossible <- FALSE
   truncated_note <- NULL
@@ -1100,6 +1197,18 @@ compute_sig_table <- function(rs, pairs_list, times, sig_yvar = "median_val",
           y_top <- if (is.function(y_lookup)) y_lookup(tm, pair, vals1, vals2) else max(c(vals1, vals2), na.rm = TRUE)
           sig_annot <- rbind(sig_annot, data.frame(Time_min = tm, y_pos = y_top, p_raw = tt$p.value,
             Cond1 = pair[1], Cond2 = pair[2], stringsAsFactors = FALSE))
+          cells <- function(cnd) if ("n_cells" %in% names(rs)) sum(rs$n_cells[rs$Condition == cnd & rs$Time_min == tm], na.rm = TRUE) else NA_real_
+          full[[length(full) + 1]] <- data.frame(
+            Time_min = tm, Group_1 = pair[1], Group_2 = pair[2],
+            N_BioRep_1 = n1, N_BioRep_2 = n2, N_Cells_1 = cells(pair[1]), N_Cells_2 = cells(pair[2]),
+            Mean_1 = mean(vals1, na.rm = TRUE), Mean_2 = mean(vals2, na.rm = TRUE),
+            SD_1 = sd(vals1, na.rm = TRUE), SD_2 = sd(vals2, na.rm = TRUE),
+            Difference_2_minus_1 = mean(vals2, na.rm = TRUE) - mean(vals1, na.rm = TRUE),
+            CI95_low = if (!is.null(tt$conf.int)) tt$conf.int[1] else NA_real_,
+            CI95_high = if (!is.null(tt$conf.int)) tt$conf.int[2] else NA_real_,
+            Test = if (test == "wilcox") "Wilcoxon rank-sum" else "Welch's t-test",
+            Statistic = unname(tt$statistic), df = if (!is.null(tt$parameter)) unname(tt$parameter) else NA_real_,
+            p_raw = tt$p.value, stringsAsFactors = FALSE)
         }
       }
     }
@@ -1113,6 +1222,11 @@ compute_sig_table <- function(rs, pairs_list, times, sig_yvar = "median_val",
     sig_annot$stars <- ifelse(sig_annot$p_adj < 0.001, "***",
                          ifelse(sig_annot$p_adj < 0.01, "**",
                                 ifelse(sig_annot$p_adj < 0.05, "*", "ns")))
+    sig_annot$Row <- seq_len(nrow(sig_annot))
+    full <- do.call(rbind, full)
+    full$p_adj <- sig_annot$p_adj
+    full$Correction <- corr
+    full$Significance <- sig_annot$stars
     sig_annot$label <- switch(label_style,
       "stars"   = sig_annot$stars,
       "stars_p" = ifelse(sig_annot$p_adj < 0.001, paste0(sig_annot$stars, "\n(p<0.001)"),
@@ -1159,7 +1273,9 @@ compute_sig_table <- function(rs, pairs_list, times, sig_yvar = "median_val",
     "Fewer than 3 replicates in at least one group: tests are underpowered; consider the mixed model or a trend test.")
   if (!is.null(truncated_note)) warn <- c(warn, truncated_note)
   if (length(warn) > 0) caption <- paste0(caption, " Note: ", paste(warn, collapse = " "))
-  list(annot = sig_annot, caption = caption, warnings = warn)
+  full <- if (is.data.frame(full)) full else NULL
+  if (!is.null(full)) full$Shown_on_figure <- seq_len(nrow(full)) %in% sig_annot$Row
+  list(annot = sig_annot, caption = caption, warnings = warn, full = full, family_size = n_family)
 }
 
 compute_flexible_replicate_summary <- function(df, measure, group_cols, yvar = "median_val") {
@@ -2076,6 +2192,230 @@ plot_radar <- function(radar_df, cols, base_sz = 12, show_points = TRUE,
   p
 }
 
+# =============================================================================
+# STATISTICS WRITE-UP (3.12.0)
+# A journal-style "Statistical analysis" and "Results" draft built from one run
+# of the Statistics tab. Everything it states comes from the stored results
+# (never from the inputs as they are now), so the text always describes the
+# analysis that was actually run. It is a draft to edit, not a finished text.
+# =============================================================================
+writeup_num <- function(x, digits = 3) {
+  ifelse(is.na(x), "NA", sub("-", "−", trimws(formatC(signif(x, digits), format = "fg", digits = digits)), fixed = TRUE))
+}
+writeup_p <- function(p) {
+  ifelse(is.na(p), "p not available",
+    ifelse(p < 0.001, "p < 0.001", ifelse(p > 0.99, "p > 0.99", paste0("p = ", formatC(p, format = "f", digits = 3)))))
+}
+writeup_join <- function(x) {
+  x <- x[nzchar(x)]
+  if (length(x) <= 1) return(paste(x, collapse = ""))
+  paste0(paste(x[-length(x)], collapse = ", "), " and ", x[length(x)])
+}
+# "Condition=Phage_MOI_0.1 | Time_min=0 min" -> "Phage MOI 0.1 at 0 min";
+# parts named in `drop` (the stratum) are left out.
+writeup_group <- function(label, drop = character(0), pretty = TRUE) {
+  vapply(as.character(label), function(lb) {
+    if (is.na(lb)) return("NA")
+    parts <- strsplit(lb, " | ", fixed = TRUE)[[1]]
+    var <- ifelse(grepl("=", parts, fixed = TRUE), sub("=.*$", "", parts), "")
+    val <- ifelse(grepl("=", parts, fixed = TRUE), sub("^[^=]*=", "", parts), parts)
+    keep <- !var %in% drop
+    var <- var[keep]; val <- val[keep]
+    if (pretty) val <- despace(val)
+    if (!length(val)) return("")
+    is_time <- var == "Time_min"
+    lead <- val[!is_time]; tm <- val[is_time]
+    out <- paste(lead, collapse = ", ")
+    if (length(tm)) out <- if (nzchar(out)) paste0(out, " at ", tm) else tm
+    out
+  }, character(1), USE.NAMES = FALSE)
+}
+# "Time_min=60" -> list(var = "Time_min", phrase = "At 60 min")
+writeup_stratum <- function(stratum, time_fmt = function(v) paste0(v, " min"), pretty = TRUE) {
+  if (is.null(stratum) || is.na(stratum) || !grepl("=", stratum, fixed = TRUE)) return(list(var = character(0), phrase = ""))
+  var <- sub("=.*$", "", stratum); val <- sub("^[^=]*=", "", stratum)
+  if (pretty) val <- despace(val)
+  if (var == "Time_min") {
+    num <- suppressWarnings(as.numeric(val))
+    list(var = var, phrase = paste0("At ", if (is.finite(num)) time_fmt(num) else val))
+  } else list(var = var, phrase = paste0("Within ", val))
+}
+writeup_term <- function(term) {
+  t <- gsub("Time_fac", "time", gsub("Condition", "condition", term))
+  if (grepl(":", t, fixed = TRUE)) paste0("the ", gsub(":", " × ", t, fixed = TRUE), " interaction") else t
+}
+
+# comparator: the control condition (the Data tab's reference); in sentences it
+# is always the group the other is compared with.
+stats_writeup_text <- function(r, unit = "", app_version = "", pretty = TRUE,
+                               time_fmt = function(v) paste0(v, " min"), alpha = 0.05, comparator = NULL) {
+  if (is.null(r)) return("Run Flexible Statistics to generate a write-up.")
+  nm <- function(x) if (pretty) despace(x) else x
+  meas <- nm(r$measurement %||% "the measurement")
+  stat <- if (identical(r$yvar_used, "mean_val") || grepl("mean", r$statistical_unit %||% "")) "mean" else "median"
+  transformed <- !is.null(r$transform_used) && !identical(r$transform_used, "none")
+  unit_txt <- if (!transformed && nzchar(unit %||% "")) paste0(" ", unit) else ""
+  desc <- r$descriptive
+  # Groups in condition order, then time order (not alphabetical: "120 min"
+  # would otherwise come before "30 min").
+  rsum <- r$replicate_summary
+  if (is.data.frame(desc) && is.data.frame(rsum) && all(c("Statistics_Group") %in% names(rsum))) {
+    keys <- intersect(c("Condition", "Time_min"), names(rsum))
+    ord_rs <- if (length(keys)) rsum[do.call(order, unname(as.list(rsum[keys]))), , drop = FALSE] else rsum
+    ord <- unique(as.character(ord_rs$Statistics_Group))
+    desc <- desc[order(match(as.character(desc$Statistics_Group), ord)), , drop = FALSE]
+  }
+  cond_of <- function(g) { m <- regmatches(g, regexpr("Condition=[^|]*", g)); if (length(m)) trimws(sub("^Condition=", "", m)) else NA_character_ }
+  nrep <- if (!is.null(desc) && "n_reps" %in% names(desc)) range(desc$n_reps, na.rm = TRUE) else c(NA, NA)
+  ncell <- if (!is.null(desc) && "n_cells" %in% names(desc)) sum(desc$n_cells, na.rm = TRUE) else NA
+  n_txt <- if (all(is.finite(nrep))) {
+    if (nrep[1] == nrep[2]) paste0("n = ", nrep[1], " biological replicates per group") else paste0("n = ", nrep[1], "-", nrep[2], " biological replicates per group")
+  } else "biological replicates"
+  corr <- r$p_adjust %||% "holm"
+  corr_name <- switch(corr, holm = "Holm", BH = "Benjamini-Hochberg", bonferroni = "Bonferroni", none = "none", corr)
+  test_name <- if (identical(r$test, "wilcox")) "the Wilcoxon rank-sum test" else "Welch's two-sample t-test"
+  pw <- r$pairwise
+  k <- if (is.data.frame(pw)) nrow(pw) else 0
+  ref <- r$reference_group
+  mode_txt <- switch(r$comparison_mode %||% "within_time",
+    within_time = "between conditions within each timepoint",
+    within_condition = "between timepoints within each condition",
+    all_pairwise = "in all pairwise combinations of groups",
+    vs_reference = paste0("against the reference group", if (!is.null(ref) && !is.na(ref) && nzchar(ref)) paste0(" (", writeup_group(ref, pretty = pretty), ")") else ""),
+    "between groups")
+
+  # ---- Statistical analysis ------------------------------------------------
+  m <- paste0(
+    meas, if (nzchar(unit_txt)) paste0(" (", trimws(unit_txt), ")") else "", " was measured for each cell",
+    if (is.finite(ncell)) paste0(" (", format(ncell, big.mark = ","), " cells in total)") else "", ". ",
+    "Because cells from the same dish are not independent, each biological replicate (dish) was summarised by the ", stat,
+    " of its cells, and all hypothesis tests were performed on these replicate ", stat, "s (", n_txt, "). ")
+  if (transformed) m <- paste0(m, "Values were analysed as ", r$transform_label, ". ")
+  if (k > 0) {
+    m <- paste0(m, "Groups were compared ", mode_txt, " using ", test_name,
+      if (corr == "none") ", without adjustment for multiple comparisons. "
+      else paste0(", and p-values were adjusted with the ", corr_name, " method across all ", k,
+                  " comparison", if (k == 1) "" else "s", " as one family. "))
+  }
+  gm <- r$global_model_kind %||% ""
+  rm_ok <- identical(gm, "rm_anova") && is.list(r$global_model) && isTRUE(r$global_model$ok)
+  lmm_ok <- !is.null(r$lmm_formula) && !is.null(r$anova_summary)
+  if (rm_ok) {
+    m <- paste0(m, "A repeated-measures ANOVA on the replicate ", stat, "s tested the effects of condition, time and their interaction, ",
+                "with dish as the error stratum for condition and the within-dish stratum for time and the interaction; ",
+                "partial η² is reported as the effect size. ")
+  } else if (lmm_ok) {
+    m <- paste0(m, "A linear mixed model was also fitted to the single-cell values, with condition, time and their interaction as fixed effects ",
+                "and random intercepts for each dish and each dish-timepoint combination. ")
+    if (grepl("none|not installed", r$lmm_df_method %||% "none", ignore.case = TRUE))
+      m <- paste0(m, "No denominator degrees of freedom were available for its F-tests (the lmerTest package was not installed), so F-statistics are reported without p-values. ")
+    else m <- paste0(m, "F-tests used ", r$lmm_df_method, " degrees of freedom. ")
+    if (is.data.frame(r$pairwise_emm) && nrow(r$pairwise_emm))
+      m <- paste0(m, "Condition contrasts within each timepoint were taken from the model's estimated marginal means (emmeans) and adjusted with the ",
+                  corr_name, " method across all ", nrow(r$pairwise_emm), " contrasts. ")
+  }
+  m <- paste0(m, "Analyses were run in CellMorphR", if (nzchar(app_version)) paste0(" ", app_version) else "",
+              " (", R.version.string, ").")
+
+  # ---- Results ---------------------------------------------------------------
+  res <- character(0)
+  if (rm_ok) {
+    tb <- r$global_model$table
+    bits <- vapply(seq_len(nrow(tb)), function(i) paste0(writeup_term(tb$Term[i]), " (F(", tb$Df[i], ", ", tb$DenDF[i], ") = ",
+      formatC(tb$F_value[i], format = "f", digits = 2), ", ", writeup_p(tb$p[i]), ", partial η² = ",
+      formatC(tb$partial_eta2[i], format = "f", digits = 2), ")"), character(1))
+    sig <- !is.na(tb$p) & tb$p < alpha
+    s <- "The repeated-measures ANOVA showed "
+    s <- paste0(s, if (any(sig)) paste0("significant effects of ", writeup_join(bits[sig])) else "no significant effects")
+    if (any(!sig)) s <- paste0(s, if (any(sig)) "; the effect of " else " of ", writeup_join(bits[!sig]),
+                               if (any(sig)) paste0(if (sum(!sig) == 1) " was" else " were", " not significant") else "")
+    res <- c(res, paste0(s, "."))
+  } else if (lmm_ok) {
+    a <- as.data.frame(r$anova_summary); terms <- rownames(a)
+    fcol <- intersect(c("F value", "F.value", "F"), names(a))[1]
+    pcol <- intersect(c("Pr(>F)", "p.value"), names(a))[1]
+    dcol <- intersect(c("NumDF", "npar", "Df"), names(a))[1]; ddcol <- intersect(c("DenDF"), names(a))[1]
+    bits <- vapply(seq_along(terms), function(i) paste0(writeup_term(terms[i]), " (F",
+      if (!is.na(dcol) && !is.na(ddcol)) paste0("(", round(a[i, dcol]), ", ", writeup_num(a[i, ddcol]), ")") else "",
+      " = ", formatC(a[i, fcol], format = "f", digits = 2),
+      if (!is.na(pcol)) paste0(", ", writeup_p(a[i, pcol])) else "", ")"), character(1))
+    res <- c(res, paste0("In the linear mixed model, the F-statistics were: ", writeup_join(bits), "."))
+  } else if (!is.null(r$global_model_message) && nzchar(r$global_model_message)) {
+    res <- c(res, paste0("No global model was fitted: ", sub("\\.?$", ".", r$global_model_message)))
+  }
+
+  if (k > 0) {
+    p_adj <- pw$p_adj
+    sig <- !is.na(p_adj) & p_adj < alpha
+    sentences <- character(0)
+    for (i in which(sig)) {
+      st <- writeup_stratum(pw$Stratum[i], time_fmt, pretty)
+      g1 <- pw$Group_1[i]; g2 <- pw$Group_2[i]; m1 <- pw$Mean_Group_1[i]; m2 <- pw$Mean_Group_2[i]
+      d <- pw$Difference_Group2_minus_Group1[i]; lo <- pw$CI95_low[i]; hi <- pw$CI95_high[i]
+      # The reference group, when there is one, is the comparator.
+      ref_set <- !is.null(ref) && !is.na(ref) && nzchar(ref) && (identical(g1, ref) || identical(g2, ref))
+      swap <- if (ref_set) identical(g2, ref)
+              else !is.null(comparator) && identical(cond_of(g2), comparator) && !identical(cond_of(g1), comparator)
+      if (swap) { tmp <- g1; g1 <- g2; g2 <- tmp; tmp <- m1; m1 <- m2; m2 <- tmp; d <- -d; tmp <- -hi; hi <- -lo; lo <- tmp }
+      a1 <- writeup_group(g1, st$var, pretty); a2 <- writeup_group(g2, st$var, pretty)
+      dir <- if (is.finite(m2) && is.finite(m1) && m2 > m1) "higher" else "lower"
+      stat_txt <- if (identical(r$test, "wilcox")) paste0("W = ", writeup_num(abs(pw$Statistic[i])))
+                  else paste0("t(", writeup_num(pw$df[i]), ") = ", formatC(abs(pw$Statistic[i]), format = "f", digits = 2))
+      ci_txt <- if (is.finite(lo) && is.finite(hi)) paste0(", 95% CI ", writeup_num(lo), " to ", writeup_num(hi)) else ""
+      lead <- if (nzchar(st$phrase)) paste0(st$phrase, ", ") else ""
+      sentences <- c(sentences, paste0(lead, a2, " had a ", dir, " ", stat, " ", meas, " than ", a1, " (", writeup_num(m2), " vs ",
+        writeup_num(m1), unit_txt, "; difference ", writeup_num(d), unit_txt, ci_txt, "; ", stat_txt, ", adjusted ", writeup_p(p_adj[i]), ")."))
+    }
+    if (length(sentences)) {
+      sentences[1] <- sub("^([A-Za-z])", "\\U\\1", sentences[1], perl = TRUE)
+      res <- c(res, paste(sentences, collapse = " "))
+    }
+    n_ns <- sum(!sig)
+    if (n_ns > 0) {
+      min_ns <- suppressWarnings(min(p_adj[!sig], na.rm = TRUE))
+      res <- c(res, if (!any(sig))
+        paste0("None of the ", k, " comparisons was significant after ", if (corr == "none") "testing" else paste0(corr_name, " correction"),
+               if (is.finite(min_ns)) paste0(" (smallest adjusted ", writeup_p(min_ns), ")") else "", ".")
+        else paste0("The remaining ", n_ns, " of ", k, " comparisons were not significant (adjusted p ≥ ", alpha, ")."))
+    }
+  }
+
+  if (is.data.frame(r$pairwise_emm) && nrow(r$pairwise_emm) && "p_adj" %in% names(r$pairwise_emm)) {
+    ce <- r$pairwise_emm; sig <- !is.na(ce$p_adj) & ce$p_adj < alpha
+    tcol <- intersect(c("Time_fac"), names(ce))[1]
+    bits <- vapply(which(sig), function(i) {
+      stat_txt <- if ("z.ratio" %in% names(ce)) paste0("z = ", formatC(ce$z.ratio[i], format = "f", digits = 2))
+                  else paste0("t(", writeup_num(ce$df[i]), ") = ", formatC(ce$t.ratio[i], format = "f", digits = 2))
+      paste0(nm(gsub(" - ", " − ", ce$contrast[i], fixed = TRUE)),
+             if (!is.na(tcol)) paste0(" at ", time_fmt(suppressWarnings(as.numeric(as.character(ce[[tcol]][i]))))) else "",
+             " (estimate ", writeup_num(ce$estimate[i]), unit_txt, ", ", stat_txt, ", adjusted ", writeup_p(ce$p_adj[i]), ")")
+    }, character(1))
+    res <- c(res, paste0("In the mixed model, ", sum(sig), " of ", nrow(ce), " condition contrasts were significant after correction",
+                         if (length(bits)) paste0(": ", writeup_join(bits)) else "", "."))
+  }
+
+  d <- r$diagnostics
+  diag_bits <- character(0)
+  if (!is.null(d$shapiro)) diag_bits <- c(diag_bits, paste0("Shapiro-Wilk on ", d$shapiro_on %||% "residuals", ", W = ",
+                                                           formatC(d$shapiro$statistic, format = "f", digits = 3), ", ", writeup_p(d$shapiro$p.value)))
+  if (!is.null(d$levene)) diag_bits <- c(diag_bits, paste0(d$levene$method %||% "Levene's test", ", F(", d$levene$df1, ", ", d$levene$df2, ") = ",
+                                                         formatC(d$levene$statistic, format = "f", digits = 2), ", ", writeup_p(d$levene$p.value)))
+  if (length(diag_bits)) res <- c(res, paste0("Assumption checks (advisory): ", paste(diag_bits, collapse = "; "), "."))
+  if (all(is.finite(nrep)) && nrep[1] < 3)
+    res <- c(res, "Some groups had fewer than three biological replicates, so these tests have little power and non-significant results should not be read as evidence of no difference.")
+
+  # ---- Group summaries -----------------------------------------------------------
+  grp <- character(0)
+  if (is.data.frame(desc) && nrow(desc)) {
+    items <- vapply(seq_len(nrow(desc)), function(i) paste0(writeup_group(desc$Statistics_Group[i], pretty = pretty), ", ",
+      writeup_num(desc$Mean[i]), " ± ", writeup_num(desc$SD[i]), " (n = ", desc$n_reps[i], ")"), character(1))
+    grp <- paste0("Replicate ", stat, "s of ", meas, if (nzchar(unit_txt)) paste0(" (", trimws(unit_txt), ")") else "", " (mean ± SD across replicates, n = biological replicates): ",
+                  paste(items, collapse = "; "), ".")
+  }
+
+  paste(c("Statistical analysis", m, "Results", res, if (length(grp)) c("Group summaries", grp)), collapse = "\n\n")
+}
+
 # ---- END OF STATISTICAL CORE (tests/helper-cellmorphr.R sources up to here) ----
 # Everything above this marker is plain R with no Shiny reactivity, so the test
 # suite can source it standalone. Keep new statistical helpers above the marker.
@@ -2177,10 +2517,10 @@ figure_controls_ui <- function(prefix, def_width = 8, def_height = 5, show_legen
       choices = names(FIGURE_SIZE_PRESETS), selected = "Custom"),
     tags$p(class = "small text-muted", style = "font-size:10px; margin-top:-6px;",
       "Sets width, height, 300 dpi and a journal-style base font. Common guidance only: check the journal's current author instructions. For a small figure also reduce point and line sizes in this tab's options."),
-    checkboxInput(paste0(prefix, "_preview_size"), "Preview at export size (what you see is what you export)", FALSE),
+    checkboxInput(paste0(prefix, "_preview_size"), "Preview at export size (what you see is what you export)", TRUE),
     conditionalPanel(paste0("input.", prefix, "_preview_size"),
       selectInput(paste0(prefix, "_preview_zoom"), "Preview zoom",
-        choices = c("100%" = "1", "150%" = "1.5", "200%" = "2", "300%" = "3"), selected = "1")),
+        choices = c("Fit to panel" = "fit", "100%" = "1", "150%" = "1.5", "200%" = "2", "300%" = "3"), selected = "fit")),
     numericInput(paste0(prefix, "_width"), "Width (in)", def_width, 1, 30, 0.1),
     numericInput(paste0(prefix, "_height"), "Height (in)", def_height, 1, 20, 0.1),
     numericInput(paste0(prefix, "_dpi"), "DPI", 300, 72, 600, 50),
@@ -2329,6 +2669,8 @@ apply_custom_labs <- function(p, input, prefix) {
   # shown, moved inside the panel. legend_key_plot() is also what the standalone
   # download is cut from, so the two always match.
   if (isTRUE(input[[paste0(prefix, "_legend_embed")]])) p <- legend_key_plot(p, inside = TRUE)
+  # Underscores in sample and column names shown as spaces (Data tab switch).
+  if (!isFALSE(input$display_despace)) p <- despace_plot(p)
   # Fold long text so it never runs past the figure edge (auto or custom alike).
   # The fold width follows the EXPORT width and the font size: a 3.5-inch
   # journal column at 7 pt holds a third of the characters an 8-inch figure at
@@ -2703,6 +3045,9 @@ ui <- page_navbar(
               uiOutput("condition_rename_ui"),
               actionButton("rename_conditions_apply", "Apply new names",
                 class = "btn-outline-primary btn-sm w-100", icon = icon("pen")),
+              checkboxInput("display_despace", "Show underscores as spaces in figures, legends and the write-up", TRUE),
+              tags$p(class = "small text-muted", style = "font-size:10px; margin-top:-8px;",
+                "Display only: Phage_MOI_0.1 is drawn as Phage MOI 0.1. The data, data tables and downloads keep the original names."),
               tags$hr(),
               tags$p(tags$strong("Timepoints"), class = "small mb-1"),
               tags$p(class = "small text-muted",
@@ -2891,6 +3236,10 @@ ui <- page_navbar(
         tags$hr(),
         download_row_ui("dist", "dl_dist"),
         downloadButton("dl_dist_data", "Download Plot Data (CSV)", class = "btn-outline-secondary w-100 mt-2"),
+        downloadButton("dl_dist_stats", "Download Figure Statistics (.xlsx)", class = "btn-outline-secondary w-100 mt-2"),
+        tags$p(class = "small text-muted", style = "font-size:10px;",
+          "Every comparison behind the brackets (means, difference, 95% CI, test statistic, df, raw and adjusted p, N), ",
+          "group summaries and the settings, for writing. The full analysis is on the Statistics tab."),
         tags$p(class = "small text-muted mt-1", style = "font-size:10px;",
           "The per-replicate medians and means behind the figure, for replotting elsewhere.")
       ),
@@ -3084,22 +3433,22 @@ ui <- page_navbar(
           uiOutput("pca_scatter_ui"),
           edit_hint_ui()),
         nav_panel("Loadings",
-          plotOutput("pca_loadings_bar", height = "500px"),
+          uiOutput("pca_loadings_bar_ui"),
           downloadButton("dl_pca_loadings", "Download Loadings Figure", class = "btn-sm btn-outline-primary m-2"),
           legend_key_inline_ui("pca_loadings")),
-        nav_panel("Trajectories", plotOutput("pca_trajectory", height = "500px"),
+        nav_panel("Trajectories", uiOutput("pca_trajectory_ui"),
           legend_key_inline_ui("pca_traj")),
         nav_panel("Diversity",
           layout_columns(col_widths = c(12),
             card(card_header("Morphological Diversity Metrics"), DTOutput("pca_diversity_table")),
-            card(card_header("PC Variance by Group"), plotOutput("pca_diversity_plot", height = "350px"),
+            card(card_header("PC Variance by Group"), uiOutput("pca_diversity_plot_ui"),
                  downloadButton("dl_pca_diversity", "Download Diversity Figure", class = "btn-sm btn-outline-primary m-2"),
                  legend_key_inline_ui("pca_diversity"))
           )
         ),
         nav_panel("Scree",
           layout_columns(col_widths = c(6, 6),
-            card(card_header("Variance Explained"), plotOutput("pca_scree", height = "300px"),
+            card(card_header("Variance Explained"), uiOutput("pca_scree_ui"),
                  downloadButton("dl_pca_scree", "Download Scree Figure", class = "btn-sm btn-outline-primary m-2"),
                  legend_key_inline_ui("pca_scree")),
             card(card_header("Loadings Table"), DTOutput("pca_loadings_table"))
@@ -3149,10 +3498,10 @@ ui <- page_navbar(
       navset_card_tab(
         nav_panel("Clusters",
           layout_columns(col_widths = c(6, 6),
-            card(card_header("Optimal k"), plotOutput("clust_k_plot", height = "300px"),
+            card(card_header("Optimal k"), uiOutput("clust_k_plot_ui"),
                  downloadButton("dl_clust_k", "Download", class = "btn-sm btn-outline-primary m-2"),
                  legend_key_inline_ui("clust_k")),
-            card(card_header("Morphospace by Phenotype"), plotOutput("clust_pca_plot", height = "300px"),
+            card(card_header("Morphospace by Phenotype"), uiOutput("clust_pca_plot_ui"),
                  downloadButton("dl_clust_pca", "Download", class = "btn-sm btn-outline-primary m-2"),
                  legend_key_inline_ui("clust_pca"))
           )
@@ -3256,6 +3605,22 @@ ui <- page_navbar(
         nav_panel("Test Suggestion", verbatimTextOutput("test_suggestion_output"), DTOutput("test_suggestion_group_table")),
         nav_panel("Descriptive", DTOutput("stat_descriptive_table"), stats_download_ui("desc", compact = TRUE)),
         nav_panel("Results", verbatimTextOutput("stat_output"), stats_download_ui("res", compact = TRUE)),
+        nav_panel("Write-up",
+          tags$div(class = "p-2",
+            tags$p(class = "small text-muted",
+              "A journal-style Statistical analysis and Results draft, written from the last run of Flexible Statistics: ",
+              "unit of analysis, test and correction, global model, every significant comparison with its numbers, and group summaries. ",
+              "Edit it here; the downloads, the analysis workbook and the full report use your edited text. ",
+              "Running the statistics again, or Regenerate, replaces it with a fresh draft."),
+            textAreaInput("stat_writeup", NULL, value = "", width = "100%", rows = 26, resize = "vertical",
+                          placeholder = "Run Flexible Statistics to generate the write-up."),
+            tags$div(class = "d-flex flex-wrap gap-2",
+              actionButton("stat_writeup_regen", "Regenerate from results", class = "btn-sm btn-outline-primary", icon = icon("rotate")),
+              tags$button(type = "button", class = "btn btn-sm btn-outline-secondary",
+                onclick = "navigator.clipboard.writeText(document.getElementById('stat_writeup').value)", icon("copy"), " Copy"),
+              downloadButton("dl_stat_writeup_txt", "Download (.txt)", class = "btn-sm btn-outline-secondary"),
+              downloadButton("dl_stat_writeup_docx", "Download (.docx)", class = "btn-sm btn-outline-secondary"))
+          )),
         nav_panel("Pairwise", DTOutput("pairwise_table"), stats_download_ui("pw", compact = TRUE)),
         nav_panel("Trend",
           tags$div(class = "p-2",
@@ -3270,7 +3635,7 @@ ui <- page_navbar(
               "Fits a linear model of replicate summaries against a numeric predictor (e.g., inducer dose) within each stratum. ",
               "This asks 'does the measurement change along the gradient?' -- usually far more powerful than dozens of pairwise tests, ",
               "especially with few biological replicates. Use 'Split Condition' on the Data tab to extract a numeric dose column first if needed."),
-            plotOutput("trend_plot", height = "380px"),
+            uiOutput("trend_plot_ui"),
             legend_key_inline_ui("trend"),
             download_row_ui("trend", "dl_trend_plot", "Download Trend Figure"),
             downloadButton("dl_trend_csv", "Download Trend Table (CSV)", class = "btn-outline-secondary w-100 mb-2"),
@@ -3294,7 +3659,7 @@ ui <- page_navbar(
               numericInput("power_alpha", "Alpha", 0.05, 0.001, 0.2, 0.01)
             ),
             uiOutput("power_scale_txt"),
-            plotOutput("power_plot", height = "360px"),
+            uiOutput("power_plot_ui"),
             legend_key_inline_ui("power"),
             download_row_ui("power", "dl_power_plot", "Download Power Figure"),
             DTOutput("power_table"),
@@ -3302,7 +3667,7 @@ ui <- page_navbar(
           )
         ),
         nav_panel("EMM Plot",
-          plotOutput("emm_plot", height = "450px"),
+          uiOutput("emm_plot_ui"),
           legend_key_inline_ui("emm"),
           tags$div(class = "p-2", download_row_ui("emm", "dl_emm_plot", "Download EMM Figure"))
         ),
@@ -3350,7 +3715,8 @@ ui <- page_navbar(
         tags$hr(),
         figure_controls_ui("es", 7, 4.5),
         tags$hr(),
-        download_row_ui("es", "dl_es")
+        download_row_ui("es", "dl_es"),
+        downloadButton("dl_es_table", "Download Effect Size Table (CSV)", class = "btn-outline-secondary w-100 mt-2")
       ),
       navset_card_tab(
         nav_panel("Plot",
@@ -3419,10 +3785,10 @@ ui <- page_navbar(
         nav_panel("Stat Heatmap",
           uiOutput("mf_heatmap_ui"),
           edit_hint_ui()),
-        nav_panel("Raw Heatmap", plotOutput("mf_raw_heatmap", height = "500px"), legend_key_inline_ui("mf_raw")),
-        nav_panel("Spider/Radar", plotOutput("mf_radar_plot", height = "550px"), legend_key_inline_ui("mf_radar")),
+        nav_panel("Raw Heatmap", uiOutput("mf_raw_heatmap_ui"), legend_key_inline_ui("mf_raw")),
+        nav_panel("Spider/Radar", uiOutput("mf_radar_plot_ui"), legend_key_inline_ui("mf_radar")),
         nav_panel("Importance",
-          plotOutput("mf_importance", height = "400px"),
+          uiOutput("mf_importance_ui"),
           downloadButton("dl_mf_importance", "Download Importance Figure", class = "btn-sm btn-outline-primary m-2"),
           legend_key_inline_ui("mf_importance")),
         nav_panel("Divergence", DTOutput("mf_divergence_table")),
@@ -3810,29 +4176,44 @@ server <- function(input, output, session) {
   # width and height (at 96 dpi x zoom) and shown as an image, so what is on
   # screen is what the PDF/PNG will be. Each figure's output is a uiOutput that
   # switches between the two.
-  register_sized_plot <- function(id, prefix, plot_fn, default_height) {
+  # size: the export size in inches for figures with no Width/Height inputs of
+  # their own (trend, EMM, power); always: those figures have no preview switch
+  # and are always shown at their export size. "Fit to panel" (the default)
+  # renders at 2x and scales the image to the panel width: the proportions and
+  # relative text size are the exported file's, at whatever size fits.
+  register_sized_plot <- function(id, prefix, plot_fn, default_height, size = c(8, 5), always = FALSE) {
+    export_wh <- function() c(input[[paste0(prefix, "_width")]] %||% size[1], input[[paste0(prefix, "_height")]] %||% size[2])
+    zoom_now <- function() input[[paste0(prefix, "_preview_zoom")]] %||% "fit"
     output[[paste0(id, "_ui")]] <- renderUI({
-      if (isTRUE(input[[paste0(prefix, "_preview_size")]])) {
-        w <- input[[paste0(prefix, "_width")]] %||% 8; h <- input[[paste0(prefix, "_height")]] %||% 5
-        z <- suppressWarnings(as.numeric(input[[paste0(prefix, "_preview_zoom")]] %||% "1")); if (!is.finite(z)) z <- 1
+      if (always || isTRUE(input[[paste0(prefix, "_preview_size")]])) {
+        wh <- export_wh(); zz <- zoom_now()
+        z <- suppressWarnings(as.numeric(zz))
+        fit <- identical(zz, "fit") || !is.finite(z)
         tagList(
           tags$p(class = "small text-muted mb-1",
-            sprintf("Preview at export size: %.2f x %.2f in, shown at %d%%. Text and spacing match the exported file.", w, h, round(100 * z))),
-          tags$div(style = "overflow:auto; max-width:100%;",
-            imageOutput(paste0(id, "_img"), width = paste0(round(w * 96 * z), "px"), height = paste0(round(h * 96 * z), "px"),
-                        dblclick = paste0(id, "_dblclick")))
+            if (fit) sprintf("Shown as exported: %.2f x %.2f in, scaled to fit the panel. Proportions and text size match the exported file.", wh[1], wh[2])
+            else sprintf("Preview at export size: %.2f x %.2f in, shown at %d%%. Text and spacing match the exported file.", wh[1], wh[2], round(100 * z))),
+          tags$div(style = if (fit) "max-width:100%; flex:0 0 auto;" else "overflow:auto; max-width:100%;",
+            if (fit) imageOutput(paste0(id, "_img"), width = "100%", height = "auto", dblclick = paste0(id, "_dblclick"))
+            else imageOutput(paste0(id, "_img"), width = paste0(round(wh[1] * 96 * z), "px"), height = paste0(round(wh[2] * 96 * z), "px"),
+                             dblclick = paste0(id, "_dblclick")))
         )
       } else {
         plotOutput(id, height = default_height, dblclick = paste0(id, "_dblclick"))
       }
     })
     output[[paste0(id, "_img")]] <- renderImage({
-      w <- input[[paste0(prefix, "_width")]] %||% 8; h <- input[[paste0(prefix, "_height")]] %||% 5
-      z <- suppressWarnings(as.numeric(input[[paste0(prefix, "_preview_zoom")]] %||% "1")); if (!is.finite(z)) z <- 1
+      wh <- export_wh(); zz <- zoom_now()
+      z <- suppressWarnings(as.numeric(zz)); fit <- identical(zz, "fit") || !is.finite(z)
+      dpi <- if (fit) 192 else 96 * z
       f <- tempfile(fileext = ".png")
-      ggsave(f, plot_fn(), width = w, height = h, dpi = 96 * z, bg = "white", limitsize = FALSE)
-      list(src = f, contentType = "image/png", width = round(w * 96 * z), height = round(h * 96 * z),
-           alt = "Figure preview at export size")
+      ggsave(f, plot_fn(), width = wh[1], height = wh[2], dpi = dpi, bg = "white", limitsize = FALSE)
+      # Fit both ways: never wider than the panel, never taller than most of
+      # the window, aspect ratio kept.
+      if (fit) list(src = f, contentType = "image/png", alt = "Figure as exported",
+                    style = "max-width:100%; max-height:75vh; width:auto; height:auto; display:block; margin:0 auto;")
+      else list(src = f, contentType = "image/png", width = round(wh[1] * 96 * z), height = round(wh[2] * 96 * z),
+                alt = "Figure preview at export size")
     }, deleteFile = TRUE)
   }
 
@@ -3887,7 +4268,11 @@ server <- function(input, output, session) {
   LEGEND_FIGURES <- LEGEND_FIGURE_TITLES
   # Secondary figures have no apply_custom_labs(); their embed switch is applied
   # at the tail of their own reactive, so render, download and key all agree.
-  embed_key <- function(prefix, p) if (isTRUE(input[[paste0(prefix, "_legend_embed")]])) legend_key_plot(p, inside = TRUE) else p
+  show_names <- function(p) if (isFALSE(input$display_despace)) p else despace_plot(p)
+  embed_key <- function(prefix, p) {
+    p <- show_names(p)
+    if (isTRUE(input[[paste0(prefix, "_legend_embed")]])) legend_key_plot(p, inside = TRUE) else p
+  }
 
   # The "what data" sentence for one figure: what it shows, out of what.
   legend_data_for <- function(prefix) {
@@ -3910,6 +4295,7 @@ server <- function(input, output, session) {
       if (isTRUE(has_time()) && !is.null(times_shown)) rs <- rs[fmt_time(rs$Time_min) %in% times_shown, , drop = FALSE]
       cnt <- table(paste(rs$Condition, rs$Time_min)); if (length(cnt)) range(as.integer(cnt)) else NULL
     }, error = function(e) NULL)
+    if (!isFALSE(input$display_despace)) { conds_shown <- despace(conds_shown); conds_total <- despace(conds_total) }
     legend_data_sentence(n_cells = nrow(df), conds_shown = conds_shown, conds_total = conds_total,
                          times_shown = times_shown, times_total = times_total, reps_range = reps,
                          source = data_source_name(), version = APP_VERSION, date = format(Sys.Date()))
@@ -5944,6 +6330,61 @@ server <- function(input, output, session) {
       write.csv(out, file, row.names = FALSE)
     })
 
+  # --- Statistics behind the Distributions figure, for writing (3.12.0) -------
+  # The same call, inputs and family as the brackets in dist_plot_obj(), so every
+  # adjusted p-value in the file is the one a bracket shows.
+  dist_figure_stats <- function() {
+    sub <- dist_subset(); df <- sub$df; rs <- sub$rs
+    validate(need(!is.null(rs) && nrow(rs) > 0, "No replicate summaries for the current selection."))
+    cond_levels <- if (is.factor(df$Condition)) levels(df$Condition) else unique(as.character(df$Condition))
+    validate(need(length(cond_levels) >= 2, "Show at least two conditions to compare."))
+    ref_cond <- input$ref_condition %||% cond_levels[1]; if (!ref_cond %in% cond_levels) ref_cond <- cond_levels[1]
+    sig_yvar <- input$sig_stat_unit %||% "median_val"
+    compare_mode <- input$sig_compare_mode %||% "vs_control"
+    pairs_list <- if (compare_mode == "all_pairwise") combn(cond_levels, 2, simplify = FALSE)
+                  else lapply(setdiff(cond_levels, ref_cond), function(trt) c(ref_cond, trt))
+    res <- compute_sig_table(rs, pairs_list, times = sort(unique(rs$Time_min)), sig_yvar = sig_yvar,
+      test = input$stat_test %||% "welch", correction = input$stat_p_adjust %||% "holm",
+      label_style = input$sig_label_style %||% "stars", show_ns = isTRUE(input$show_ns))
+    brackets_on <- isTRUE(input$show_sig) && !isTRUE(input$dist_sample_x_mode) &&
+      (input$dist_type %||% "violin") %in% c("violin", "strip", "sina", "boxstrip", "dotplot")
+    full <- res$full
+    if (!is.null(full)) {
+      full$Shown_on_figure <- brackets_on & full$Shown_on_figure
+      full <- cbind(Timepoint = fmt_time(full$Time_min), full)
+    }
+    stat_word <- if (sig_yvar == "mean_val") "mean" else "median"
+    grp <- rs %>% group_by(Condition, Time_min) %>%
+      summarise(N_BioRep = n(), N_Cells = if ("n_cells" %in% names(rs)) sum(n_cells, na.rm = TRUE) else NA_real_,
+                Mean = mean(.data[[sig_yvar]], na.rm = TRUE), SD = sd(.data[[sig_yvar]], na.rm = TRUE),
+                SEM = sd(.data[[sig_yvar]], na.rm = TRUE) / sqrt(n()), Median = median(.data[[sig_yvar]], na.rm = TRUE),
+                Min = min(.data[[sig_yvar]], na.rm = TRUE), Max = max(.data[[sig_yvar]], na.rm = TRUE), .groups = "drop")
+    grp <- cbind(Timepoint = fmt_time(grp$Time_min), as.data.frame(grp))
+    settings <- data.frame(Field = c("App version", "Generated", "Source", "Measurement", "Transform", "Statistical unit",
+                                     "Test", "P-value correction", "Comparisons", "Reference condition", "Family size",
+                                     "Conditions shown", "Timepoints shown", "Brackets on the figure", "Figure caption"),
+      Value = c(APP_VERSION, format(Sys.time()), data_source_name(), measure_label(), input$data_transform %||% "none",
+                paste0("replicate ", stat_word, "s (each value = one biological replicate's ", stat_word, " over its cells)"),
+                if (identical(input$stat_test, "wilcox")) "Wilcoxon rank-sum" else "Welch's t-test",
+                input$stat_p_adjust %||% "holm",
+                if (compare_mode == "all_pairwise") "all pairs of conditions within each timepoint" else "each condition vs the reference, within each timepoint",
+                if (compare_mode == "all_pairwise") "-" else ref_cond, res$family_size %||% 0,
+                paste(cond_levels, collapse = ", "), paste(fmt_time(sort(unique(rs$Time_min))), collapse = ", "),
+                if (brackets_on) "shown (the Shown_on_figure column marks which)" else "not shown on the figure (switched off or not available for this plot type)",
+                res$caption), stringsAsFactors = FALSE)
+    list(Settings = settings,
+         Comparisons = as_sheet(full, "No comparison could be tested (each group needs at least 2 replicates)"),
+         Group_summaries = as_sheet(grp),
+         Replicate_summaries = as_sheet(rs))
+  }
+  output$dl_dist_stats <- downloadHandler(
+    filename = function() paste0("distributions_statistics_", gsub("[^A-Za-z0-9_.-]+", "_", current_measure() %||% "figure"), "_", Sys.Date(),
+                                 if (has_writexl) ".xlsx" else ".csv"),
+    content = function(file) {
+      sh <- dist_figure_stats()
+      if (has_writexl) writexl::write_xlsx(sh, path = file) else write.csv(sh$Comparisons, file, row.names = FALSE)
+    })
+
   # --- Keep the figure brackets and the Statistics table in one family --------
   # The brackets always compare conditions WITHIN each timepoint, on replicate
   # summaries, with the Statistics tab's test and correction. The Statistics tab
@@ -6323,6 +6764,7 @@ server <- function(input, output, session) {
     embed_key("power", p)
   })
   register_legend_key("power", power_plot_obj, inline = TRUE)
+  register_sized_plot("power_plot", "power", power_plot_obj, "360px", size = c(9, 5.5), always = TRUE)
   output$power_plot <- renderPlot({ power_plot_obj() })
   output$dl_power_plot <- downloadHandler(
     filename = function() paste0("power_", input$measure %||% "figure", ".", fmt_ext(input$power_format %||% "pdf")),
@@ -6476,6 +6918,18 @@ server <- function(input, output, session) {
                         emm, method = "pairwise", simple = "Condition",
                         combine = TRUE, adjust = "none")),
                         error = function(e) NULL)
+              # Name the degrees of freedom emmeans actually used. Large data
+              # sets (over 3000 cells) and models without lmerTest/pbkrtest fall
+              # back to asymptotic z tests; until 3.12.0 the label always said
+              # Kenward-Roger.
+              emm_df_txt <- if (is.null(cons)) "" else {
+                msg <- attr(cons, "mesg") %||% character(0)
+                dm <- grep("Degrees-of-freedom method", msg, value = TRUE)
+                if (length(dm)) paste0(trimws(sub(".*Degrees-of-freedom method:", "", dm[1])), " degrees of freedom")
+                else if ("df" %in% names(cons) && all(!is.finite(cons$df))) "asymptotic degrees of freedom (z tests)"
+                else "the degrees of freedom emmeans chose"
+              }
+              if (identical(emm_df_txt, "asymptotic degrees of freedom")) emm_df_txt <- "asymptotic degrees of freedom (z tests)"
               if (!is.null(cons) && "p.value" %in% names(cons)) {
                 corr <- results$p_adjust
                 cons$p_raw <- cons$p.value
@@ -6485,7 +6939,7 @@ server <- function(input, output, session) {
                 cons$Significance <- make_significance_label(cons$p_adj)
                 results$emm_family <- paste0(
                   "Condition contrasts at every timepoint, corrected as one family of ",
-                  nrow(cons), " (\"", corr, "\"), on Kenward-Roger degrees of freedom.")
+                  nrow(cons), " (\"", corr, "\"), on ", emm_df_txt, ".")
               }
               results$pairwise_emm <- cons
               results$emm_summary <- tryCatch(as.data.frame(summary(emm)), error = function(e) NULL)
@@ -6596,6 +7050,7 @@ server <- function(input, output, session) {
     embed_key("emm", wrap_legend_labels(p))
   })
   register_legend_key("emm", emm_plot_obj, inline = TRUE)
+  register_sized_plot("emm_plot", "emm", emm_plot_obj, "450px", size = c(7, 4.5), always = TRUE)
   output$emm_plot <- renderPlot({ emm_plot_obj() })
   output$dl_emm_plot <- downloadHandler(
     filename = function() paste0("emm_plot.", fmt_ext(input$emm_format %||% "pdf")),
@@ -6696,6 +7151,7 @@ server <- function(input, output, session) {
     embed_key("trend", p)
   })
   register_legend_key("trend", trend_plot_obj, inline = TRUE)
+  register_sized_plot("trend_plot", "trend", trend_plot_obj, "380px", size = c(9, 6), always = TRUE)
   output$trend_plot <- renderPlot({ trend_plot_obj() })
   output$trend_table <- renderDT({
     req(trend_results())
@@ -6744,6 +7200,7 @@ server <- function(input, output, session) {
       "Test_suggestion"     = lines_df(r$test_suggestion$summary %||% "No suggestion was generated"),
       "Replicate_summaries" = as_sheet(r$replicate_summary, "No replicate summaries"),
       "Comparison_preview"  = as_sheet(r$comparison_preview, "No comparisons"),
+      "Write_up"            = lines_df(writeup_current()),
       "Report"              = lines_df(utils::capture.output(print_stat_report(r, include_tables = FALSE)))
     )
   }
@@ -6764,6 +7221,7 @@ server <- function(input, output, session) {
     cat("CellMorphR ", APP_VERSION, " -- Flexible Statistical Results\n", sep = "")
     cat("Date:", as.character(Sys.time()), "\n\n")
     print_stat_report(r, include_tables = TRUE)
+    cat("\n=== WRITE-UP (journal-style draft; edit before use) ===\n\n", writeup_current(), "\n", sep = "")
   }
   # The same four downloads are offered in the sidebar and under each results panel.
   for (where in c("side", "desc", "res", "pw")) local({
@@ -6784,6 +7242,45 @@ server <- function(input, output, session) {
       filename = function() paste0(stats_file_stem(), ".txt"),
       content = write_stats_report)
   })
+
+  # --- Write-up: journal-style text from the last run, editable -------------
+  writeup_generated <- function(r) {
+    if (is.null(r)) return("")
+    u <- measure_units[[r$measurement %||% ""]] %||% ""
+    stats_writeup_text(r, unit = u, app_version = APP_VERSION, pretty = !isFALSE(input$display_despace), time_fmt = fmt_time,
+                       comparator = input$ref_condition)
+  }
+  writeup_current <- function() {
+    t <- input$stat_writeup
+    if (!is.null(t) && nzchar(trimws(t))) t else writeup_generated(stat_results())
+  }
+  observeEvent(stat_results(), {
+    r <- stat_results(); req(r)
+    updateTextAreaInput(session, "stat_writeup", value = writeup_generated(r))
+  })
+  observeEvent(input$stat_writeup_regen, {
+    r <- stat_results()
+    if (is.null(r)) { showNotification("Run Flexible Statistics first.", type = "warning"); return() }
+    updateTextAreaInput(session, "stat_writeup", value = writeup_generated(r))
+  })
+  write_utf8 <- function(txt, file) { con <- file(file, open = "w", encoding = "UTF-8"); on.exit(close(con)); writeLines(txt, con) }
+  output$dl_stat_writeup_txt <- downloadHandler(
+    filename = function() paste0("writeup_", stats_file_stem(), ".txt"),
+    content = function(file) { validate(need(!is.null(stat_results()), "Run Flexible Statistics first.")); write_utf8(writeup_current(), file) })
+  output$dl_stat_writeup_docx <- downloadHandler(
+    filename = function() paste0("writeup_", stats_file_stem(), if (has_officer) ".docx" else ".txt"),
+    content = function(file) {
+      validate(need(!is.null(stat_results()), "Run Flexible Statistics first."))
+      txt <- writeup_current()
+      if (!has_officer) return(write_utf8(txt, file))
+      paras <- trimws(strsplit(gsub("\r", "", txt), "\n\\s*\n")[[1]]); paras <- paras[nzchar(paras)]
+      doc <- officer::read_docx()
+      for (pp in paras) {
+        heading <- !grepl("\n", pp) && nchar(pp) <= 40 && !grepl("[.:;]$", pp)
+        doc <- officer::body_add_par(doc, gsub("\n", " ", pp), style = if (heading) "heading 2" else "Normal")
+      }
+      print(doc, target = file)
+    })
 
   # === EFFECT SIZES TAB ===
   es_data <- reactive({
@@ -6881,6 +7378,9 @@ server <- function(input, output, session) {
   register_batch_export("es", es_plot_obj, "effect_sizes")
   register_sized_plot("es_plot", "es", es_plot_obj, "450px")
   output$es_table <- renderDT({ req(es_data()); esd <- es_data(); esd[] <- lapply(esd, function(x) if (is.numeric(x)) round(x, 3) else x); datatable(esd, options = list(dom = 't')) })
+  output$dl_es_table <- downloadHandler(
+    filename = function() paste0("effect_sizes_", gsub("[^A-Za-z0-9_.-]+", "_", current_measure() %||% "figure"), "_", Sys.Date(), ".csv"),
+    content = function(file) { req(es_data()); write.csv(as.data.frame(es_data()), file, row.names = FALSE) })
   output$dl_es <- downloadHandler(
     filename = function() paste0("effect_sizes_", input$measure, ".", fmt_ext(input$es_format)),
     content  = function(file) save_figure(file, es_plot_obj(), input$es_width, input$es_height, input$es_dpi, input$es_format, transparent = isTRUE(input$es_transparent)))
@@ -6977,6 +7477,7 @@ server <- function(input, output, session) {
     embed_key("pca_scree", p)
   })
   register_legend_key("pca_scree", pca_scree_obj, "pca", inline = TRUE)
+  register_sized_plot("pca_scree", "pca", pca_scree_obj, "300px", size = c(8, 7))
   output$pca_scree <- renderPlot({ pca_scree_obj() })
   output$dl_pca_scree <- downloadHandler(
     filename = function() paste0("pca_scree.", fmt_ext(input$pca_format)),
@@ -7004,6 +7505,9 @@ server <- function(input, output, session) {
     embed_key("pca_traj", p)
   })
   register_legend_key("pca_traj", pca_traj_obj, "pca", inline = TRUE)
+  register_sized_plot("pca_trajectory", "pca", function() {
+    validate(need(isTRUE(input$pca_show_trajectories), "Enable 'Show centroid trajectories' in the sidebar."))
+    pca_traj_obj() }, "500px", size = c(8, 7))
 
   output$pca_trajectory <- renderPlot({
     if (isTRUE(input$pca_show_trajectories)) pca_traj_obj()
@@ -7031,8 +7535,8 @@ server <- function(input, output, session) {
              title = paste0("Feature Contributions to ", pc), subtitle = subtitle, fill = "Loading sign") +
         get_theme(input, "pca")
     }
-    list(p1 = panel("PC1", 1, "Which morphological features drive the main axis of variation"),
-         p2 = if (ncol(rot) >= 3) panel("PC2", 2) else NULL)
+    list(p1 = show_names(panel("PC1", 1, "Which morphological features drive the main axis of variation")),
+         p2 = if (ncol(rot) >= 3) show_names(panel("PC2", 2)) else NULL)
   })
   pca_loadings_bar_obj <- reactive({
     pp <- pca_loading_panels(); hide <- theme(legend.position = "none")
@@ -7040,6 +7544,7 @@ server <- function(input, output, session) {
     if (!is.null(pp$p2) && has_patchwork) p1 / (pp$p2 + hide) else p1
   })
   register_legend_key("pca_loadings", function() pca_loading_panels()$p1, "pca", inline = TRUE)
+  register_sized_plot("pca_loadings_bar", "pca", function() pca_loadings_bar_obj(), "500px", size = c(8, 7))
   output$pca_loadings_bar <- renderPlot({ pca_loadings_bar_obj() })
   output$dl_pca_loadings <- downloadHandler(
     filename = function() paste0("pca_loadings.", fmt_ext(input$pca_format)),
@@ -7114,7 +7619,7 @@ server <- function(input, output, session) {
            title = "Morphological Heterogeneity",
            subtitle = "Higher = more phenotypic spread from group center") +
       get_theme(input, "pca")
-    list(p1 = p1, p2 = p2)
+    list(p1 = show_names(p1), p2 = show_names(p2))
   })
   pca_diversity_plot_obj <- reactive({
     pp <- pca_diversity_panels()
@@ -7124,6 +7629,7 @@ server <- function(input, output, session) {
     } else if (has_patchwork) pp$p1 + pp$p2 + patchwork::plot_layout(guides = "collect") else pp$p1
   })
   register_legend_key("pca_diversity", function() pca_diversity_panels()$p1, "pca", inline = TRUE)
+  register_sized_plot("pca_diversity_plot", "pca", function() pca_diversity_plot_obj(), "350px", size = c(8, 7))
   output$pca_diversity_plot <- renderPlot({ pca_diversity_plot_obj() })
   output$dl_pca_diversity <- downloadHandler(
     filename = function() paste0("pca_diversity.", fmt_ext(input$pca_format)),
@@ -7169,6 +7675,7 @@ server <- function(input, output, session) {
     embed_key("clust_k", p)
   })
   register_legend_key("clust_k", clust_k_plot_obj, "clust", inline = TRUE)
+  register_sized_plot("clust_k_plot", "clust", clust_k_plot_obj, "300px", size = c(10, 5))
   output$clust_k_plot <- renderPlot({ clust_k_plot_obj() })
   output$dl_clust_k <- downloadHandler(
     filename = function() paste0("cluster_optimal_k.", fmt_ext(input$clust_format)),
@@ -7183,6 +7690,7 @@ server <- function(input, output, session) {
     embed_key("clust_pca", p)
   })
   register_legend_key("clust_pca", clust_pca_plot_obj, "clust", inline = TRUE)
+  register_sized_plot("clust_pca_plot", "clust", clust_pca_plot_obj, "300px", size = c(10, 5))
   output$clust_pca_plot <- renderPlot({ clust_pca_plot_obj() })
   output$dl_clust_pca <- downloadHandler(
     filename = function() paste0("cluster_pca.", fmt_ext(input$clust_format)),
@@ -7325,6 +7833,7 @@ server <- function(input, output, session) {
     embed_key("mf_importance", p)
   })
   register_legend_key("mf_importance", mf_importance_obj, "mf", inline = TRUE)
+  register_sized_plot("mf_importance", "mf", mf_importance_obj, "400px", size = c(8, 6))
   output$mf_importance <- renderPlot({ mf_importance_obj() })
   output$dl_mf_importance <- downloadHandler(
     filename = function() paste0("feature_importance.", fmt_ext(input$mf_format)),
@@ -7408,6 +7917,7 @@ server <- function(input, output, session) {
     embed_key("mf_raw", p)
   })
   register_legend_key("mf_raw", mf_raw_heatmap_obj, "mf", inline = TRUE)
+  register_sized_plot("mf_raw_heatmap", "mf", mf_raw_heatmap_obj, "500px", size = c(8, 6))
 
   output$mf_raw_heatmap <- renderPlot({ mf_raw_heatmap_obj() })
   output$dl_mf_raw_heatmap <- downloadHandler(
@@ -7446,6 +7956,7 @@ server <- function(input, output, session) {
     embed_key("mf_radar", p)
   })
   register_legend_key("mf_radar", mf_radar_obj, "mf", inline = TRUE)
+  register_sized_plot("mf_radar_plot", "mf", mf_radar_obj, "550px", size = c(8, 6))
 
   output$mf_radar_plot <- renderPlot({ mf_radar_obj() })
   output$dl_mf_radar <- downloadHandler(
@@ -7984,8 +8495,8 @@ server <- function(input, output, session) {
     # into a single shared legend below the figure. Whichever panels the user
     # picks, no panel ends up with a legend spilling over its neighbours.
     labeled <- lapply(seq_along(panels), function(i) {
-      panels[[i]] + ggtitle(LETTERS[i]) +
-        theme(legend.position = if (i == 1) "bottom" else "none")
+      show_names(panels[[i]] + ggtitle(LETTERS[i]) +
+        theme(legend.position = if (i == 1) "bottom" else "none"))
     })
     n_panels <- length(labeled)
     pub_title <- {

@@ -22,7 +22,7 @@ Prefer the terminal? `Rscript launcher.R` (Windows) or `Rscript run_app.R` (macO
 
 | Version | App file | Status |
 |---------|----------|--------|
-| **3.11.0** (current) | `CellMorphR_v3.R` | Maintained. Statistics analysis workbook (every result table, one sheet each) with descriptive, pairwise and report downloads, Legend key on every figure (secondary figures included), format-aware Trend/Power/EMM downloads, Batch figure export (measurements x formats), 12 tabs including a Legend tab, report workbook, unit picker, legend draft with display choices, sample colour map (hex table, CSV export/import), legend key (standalone, text starter, on-figure) for every figure, 11 analysis tabs, SuperPlot options, fraction-of-cells-beyond-threshold analysis, replicate power planner, baseline-normalised trajectories, colourblind-safe default palette with colour-vision preview, per-measurement axis units, SD/SEM/95% CI error bars, plot-data CSV export, multi-file import, click-to-edit figure text, editable PDF/SVG/PowerPoint export, dose-response trend test, anti-pseudoreplication statistics throughout. **The global models were corrected in 3.2.0 — p-values and effect sizes from 3.1.2 and earlier are not comparable. See CHANGELOG.md.** |
+| **3.12.0** (current) | `CellMorphR_v3.R` | Maintained. On-screen figures drawn at export size (fit to panel), underscores shown as spaces, editable journal-style statistics write-up (.txt/.docx), figure statistics download, Statistics analysis workbook (every result table, one sheet each) with descriptive, pairwise and report downloads, Legend key on every figure (secondary figures included), format-aware Trend/Power/EMM downloads, Batch figure export (measurements x formats), 12 tabs including a Legend tab, report workbook, unit picker, legend draft with display choices, sample colour map (hex table, CSV export/import), legend key (standalone, text starter, on-figure) for every figure, 11 analysis tabs, SuperPlot options, fraction-of-cells-beyond-threshold analysis, replicate power planner, baseline-normalised trajectories, colourblind-safe default palette with colour-vision preview, per-measurement axis units, SD/SEM/95% CI error bars, plot-data CSV export, multi-file import, click-to-edit figure text, editable PDF/SVG/PowerPoint export, dose-response trend test, anti-pseudoreplication statistics throughout. **The global models were corrected in 3.2.0 — p-values and effect sizes from 3.1.2 and earlier are not comparable. See CHANGELOG.md.** |
 | 1.0.0 | `archive/CellMorphR_v1.0.R` | Archived and unmaintained - see [archive/README.md](archive/README.md). |
 
 Every release is downloadable from the [Releases page](https://github.com/mbaffour/CellMorphR/releases).
@@ -551,6 +551,20 @@ trend, EMM and power) has the same three things folded under its plot as a
 
 The PPTX panel deck includes a legend-key slide.
 
+### Statistics write-up
+
+The Statistics tab's **Write-up** panel drafts a journal-style *Statistical
+analysis* and *Results* text from the last run: the unit of analysis and n,
+the test and correction family, the global model, each significant
+comparison with its means, difference, 95% CI, test statistic and adjusted p,
+the assumption checks and group summaries. Edit it in the box; **Copy**,
+**Download (.txt)** and **Download (.docx)** use your edited text. Running the
+statistics again, or **Regenerate**, replaces it. The Distributions tab's
+**Download Figure Statistics (.xlsx)** gives the numbers behind its brackets.
+
+Sample names with underscores are drawn with spaces in figures and text (Data
+tab switch); the data and tables keep the original names.
+
 ### Legend tab
 
 One place for every figure's legend key and draft (main figures first, then
@@ -562,6 +576,11 @@ version and date), **Download All Legend Drafts (.txt)**, and the report
 workbook.
 
 ### Exporting
+
+Every figure is shown on screen at its export width and height, scaled to fit
+the panel (**Preview at export size**, zoom **Fit to panel**), so the downloaded
+file has the proportions and text size you see. Turn the preview off in Export
+Settings to draw the figure at panel size instead.
 
 The file format (PDF, PNG, SVG, TIFF, EPS, editable PPTX) is chosen right
 beside each tab's **Download Figure** button. **Batch Export**, at the end of

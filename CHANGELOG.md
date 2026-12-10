@@ -4,6 +4,47 @@ All notable changes to CellMorphR are recorded here. Versions before 3.2.0 were
 not changelogged; for those, see the version table in the
 [README](README.md#overview) and the commit history.
 
+## 3.12.0 — 2026-12-09
+
+**What you see is what you export; names without underscores; a write-up of the statistics.**
+
+- **On-screen figures match the export.** Figures used to be drawn at the
+  size of the panel (about 15 inches wide at 72 dpi) while the download used
+  the Export Settings size (8 inches by default), so text, points and spacing
+  shifted and the downloaded figure looked squeezed. "Preview at export size"
+  is now on by default, with a new **Fit to panel** zoom: the figure is drawn
+  at its export width and height and scaled to fit the panel, so proportions
+  and relative text size are those of the file. The secondary figures
+  (loadings, scree, trajectory, diversity, optimal k, phenotype morphospace,
+  raw heatmap, radar, importance) use their tab's export size, and Trend,
+  EMM and Power are always shown at their fixed export sizes.
+- **Underscores shown as spaces.** A Data-tab switch (on by default) draws
+  Phage_MOI_0.1 as "Phage MOI 0.1" in legends, axis labels, facet strips,
+  titles and axis titles (Time_min becomes "Time min"), in the legend key and
+  draft, and in the write-up. It is display only: the data, data tables and
+  downloads keep the original names, so colour maps, filters and Split
+  Condition are unaffected.
+- **Write-up tab on Statistics.** A journal-style *Statistical analysis* and
+  *Results* draft built from the last run: unit of analysis and n, test and
+  correction family, the global model (F, df, p and partial η² for the
+  repeated-measures ANOVA; F without p for the mixed model when lmerTest is
+  absent, with the emmeans contrasts), every significant comparison with both
+  group means, the difference and its 95% CI, the test statistic and adjusted
+  p, a count of the non-significant ones, the advisory assumption checks and a
+  group-summary sentence. Edit it in place; Copy, Download (.txt) and
+  Download (.docx) use the edited text, which is also added to the analysis
+  workbook (Write_up sheet) and the full report.
+- **Download Figure Statistics (.xlsx)** on Distributions: every comparison
+  behind the brackets (means, SD, difference, 95% CI, statistic, df, raw and
+  adjusted p, N replicates and cells, and whether it is drawn), group
+  summaries, replicate summaries and the settings. The adjusted p-values are
+  the ones the brackets show, from the same computation.
+- **Download Effect Size Table (CSV)** on Effect Sizes.
+- **Fix: mixed-model contrast label.** The EMM family note always said
+  "Kenward-Roger degrees of freedom". With more than 3000 cells, or without
+  lmerTest/pbkrtest, emmeans uses asymptotic z tests; the note now names the
+  method actually used.
+
 ## 3.11.0 — 2026-11-10
 
 **Statistics downloads: the whole analysis as one workbook.**

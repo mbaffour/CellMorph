@@ -151,3 +151,35 @@ test_that("the Effect Sizes tab survives a condition that is absent at a timepoi
   expect_true(is.finite(later$hedges_g))
   expect_true(is.finite(later$hedges_g_low) && is.finite(later$hedges_g_high))
 })
+
+# 3.12.0: the journal-style write-up is built from the stored results only and
+# reads cleanly for both global models.
+test_that("the write-up describes the run that was made, for both global models", {
+  set.seed(77)
+  dat <- make_cellmorph_data(ncell = 40, times = c(0, 30, 60))
+  dat$Condition <- ifelse(dat$Condition == "Trt", "Trt_high", "Ctrl")
+  for (gm in c("anova", "lmm")) {
+    out <- NULL
+    shiny::testServer(app_env$server, {
+      dat$Condition <- factor(dat$Condition, levels = c("Ctrl", "Trt_high"))
+      raw_data(dat); measure_cols("Area")
+      session$setInputs(measure = "Area", stat_measure = "Area", stat_summary = "median_val",
+        stat_group_cols = c("Condition", "Time_min"), stat_compare_mode = "within_time", stat_test = "welch",
+        stat_p_adjust = "holm", data_transform = "none", ref_condition = "Ctrl", stat_method = gm, display_despace = TRUE)
+      session$setInputs(run_stats = 1)
+      out <<- list(r = stat_results(), txt = writeup_generated(stat_results()))
+    })
+    txt <- out$txt
+    expect_match(txt, "^Statistical analysis\n\n")
+    expect_match(txt, "replicate medians \\(n = 3 biological replicates per group\\)")
+    expect_match(txt, "Holm method across all 3 comparisons")
+    expect_false(grepl("_", txt))
+    expect_false(grepl("\\bNA\\b", txt))
+    if (gm == "lmm" && !requireNamespace("lmerTest", quietly = TRUE)) {
+      expect_match(txt, "reported without p-values")
+      expect_false(grepl("interaction \\(F[^)]*p [<=>]", txt))
+      expect_false(grepl("Kenward-Roger", out$r$emm_family %||% ""))
+    }
+    if (gm == "anova") expect_match(txt, "partial η²")
+  }
+})
