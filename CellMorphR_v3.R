@@ -33,7 +33,7 @@ library(scales)
 if (!exists("%||%", mode = "function")) `%||%` <- function(a, b) if (!is.null(a)) a else b
 
 # Single source of truth for the app version (navbar, hero, footer, session files)
-APP_VERSION <- "3.12.0"
+APP_VERSION <- "3.12.1"
 
 # Attempt to load optional packages
 has_lme4     <- requireNamespace("lme4", quietly = TRUE)
@@ -2921,6 +2921,33 @@ ui <- page_navbar(
         var el = document.getElementById('theme-css');
         if (el) el.innerHTML = css;
       });
+      // 'Fit to panel' figures: cap each image's height at the space left in
+      // its card below the image's top, so the whole figure is visible without
+      // scrolling (the width is already capped at the panel). Never below
+      // 260 px; a very short window then scrolls rather than shrinking the
+      // figure to nothing.
+      (function() {
+        function fitOne(img) {
+          if (!img.offsetParent) return;
+          var box = img.closest('.card-body') || img.closest('.tab-pane') || img.parentElement;
+          var cs = getComputedStyle(box);
+          var top = img.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
+          var avail = box.clientHeight - parseFloat(cs.paddingBottom || 0) - top - 6;
+          img.style.maxHeight = Math.max(260, Math.floor(avail)) + 'px';
+        }
+        function fitAll() { document.querySelectorAll('img.cm-fit-img').forEach(fitOne); }
+        var pending = null;
+        function soon() { if (pending) clearTimeout(pending); pending = setTimeout(fitAll, 60); }
+        window.addEventListener('resize', soon);
+        document.addEventListener('load', function(e) {
+          if (e.target && e.target.classList && e.target.classList.contains('cm-fit-img')) fitOne(e.target);
+        }, true);
+        $(document).on('shiny:value shown.bs.tab shown.bs.collapse hidden.bs.collapse', soon);
+        if (window.ResizeObserver) {
+          var ro = new ResizeObserver(soon);
+          $(function() { ro.observe(document.body); });
+        }
+      })();
     "))
   ),
   fillable = TRUE,
@@ -4208,9 +4235,10 @@ server <- function(input, output, session) {
       dpi <- if (fit) 192 else 96 * z
       f <- tempfile(fileext = ".png")
       ggsave(f, plot_fn(), width = wh[1], height = wh[2], dpi = dpi, bg = "white", limitsize = FALSE)
-      # Fit both ways: never wider than the panel, never taller than most of
-      # the window, aspect ratio kept.
-      if (fit) list(src = f, contentType = "image/png", alt = "Figure as exported",
+      # Fit both ways, aspect ratio kept: never wider than the panel, and never
+      # taller than the room left in its card (set by the cm-fit-img script in
+      # the page head; 75vh until that runs).
+      if (fit) list(src = f, contentType = "image/png", alt = "Figure as exported", class = "cm-fit-img",
                     style = "max-width:100%; max-height:75vh; width:auto; height:auto; display:block; margin:0 auto;")
       else list(src = f, contentType = "image/png", width = round(wh[1] * 96 * z), height = round(wh[2] * 96 * z),
                 alt = "Figure preview at export size")

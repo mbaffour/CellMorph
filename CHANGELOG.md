@@ -4,6 +4,17 @@ All notable changes to CellMorphR are recorded here. Versions before 3.2.0 were
 not changelogged; for those, see the version table in the
 [README](README.md#overview) and the commit history.
 
+## 3.12.1 — 2026-12-14
+
+- **Fix: figures cut off at the bottom.** "Fit to panel" capped a figure's
+  height at 75% of the window, which did not allow for the navigation bar,
+  tabs and notes above it, so the bottom of taller figures (axis titles,
+  x-axis labels) fell below the card on Trajectories, Effect Sizes and
+  others. Each figure is now capped at the room actually left in its card and
+  refitted when the window, sidebar or tab changes, so the whole figure is
+  visible at its export proportions. Very short windows keep a 260 px minimum
+  and scroll.
+
 ## 3.12.0 — 2026-12-09
 
 **What you see is what you export; names without underscores; a write-up of the statistics.**
