@@ -4,6 +4,55 @@ All notable changes to CellMorphR are recorded here. Versions before 3.2.0 were
 not changelogged; for those, see the version table in the
 [README](README.md#overview) and the commit history.
 
+## 3.13.0 — 2026-12-17
+
+**Save the whole project in one file, and open it to carry on where you left off.**
+
+- **Save Project** (Data tab, and a **Save project** link in the navigation bar
+  on every tab) writes one `.cmproj` file: the data as it stands (with sample
+  renames and Split Condition), the measurement columns, timepoint labels,
+  units, sample colours, the value of every control on every tab (plot types,
+  sample and timepoint filters, thresholds, the Statistics setup, figure text,
+  typography and export sizes), which analyses had been run, and an edited
+  write-up. A box names the file; blank uses the data name and the date.
+- **Open Project** (start page, Data tab, or either data picker) reads and
+  checks the whole file first, then replaces the data and brings every control
+  back. A file that is not a usable project is refused with the reason and
+  nothing is changed. Opening works on a fresh page and over a session that
+  already has other data and settings.
+- **Analyses are run again, not stored.** Flexible Statistics, the trend test,
+  phenotype clustering and the multi-feature analysis are re-run on open from
+  the restored data and settings, so a result can never disagree with the data
+  beside it. An edited write-up comes back as you left it. An analysis that
+  had not been run is not run, and one that could not be run again is named
+  in the message instead of being passed over.
+- **Reproducible phenotypes.** k-means (and the optimal-k search) now start
+  from a fixed seed, so clustering the same data with the same settings gives
+  the same phenotypes every time, including after a project is re-opened. The
+  caller's random-number stream is left untouched.
+- **The file.** Gzip-compressed JSON; the table is stored column by column
+  with its types and replicate order, and numbers with as many digits as it
+  takes to read back the identical value. 300,000 cells by 7 measurements
+  make a 19 MB file (the same table as CSV is 43 MB) that the file functions
+  write in about 2 s and read in about 3 s. In the running app, a
+  140,000-cell, 9 MB project opened in about 8 s, upload, restore and the
+  statistics re-run included.
+- **Uploads up to 1 GB.** Shiny's 5 MB default was smaller than a large
+  single-cell table; the limit is raised unless you set your own.
+- Controls built by the server (Statistics grouping and reference group,
+  feature lists, sample filters, colour pickers) are now drawn at start
+  instead of when their tab is first opened, so a project can restore them
+  before the analyses that read them run.
+- Older `.rds` session files still open (data and figure settings only), now
+  also over data that is already loaded. The Save Session (.rds) button is
+  replaced by Save Project.
+- `tests/testthat/test-project-file.R` (file round trip, bad files, save in
+  one session and open in another with identical statistics and phenotypes).
+  Checked live: 488 controls compared after save, page reload and open, and
+  after opening over a changed session; with a non-default reference group
+  the pairwise, trend and multi-feature CSVs were byte-identical before and
+  after, and the report differed only in its date line.
+
 ## 3.12.1 — 2026-12-14
 
 - **Fix: figures cut off at the bottom.** "Fit to panel" capped a figure's

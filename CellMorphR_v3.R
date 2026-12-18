@@ -33,7 +33,7 @@ library(scales)
 if (!exists("%||%", mode = "function")) `%||%` <- function(a, b) if (!is.null(a)) a else b
 
 # Single source of truth for the app version (navbar, hero, footer, session files)
-APP_VERSION <- "3.12.1"
+APP_VERSION <- "3.13.0"
 
 # Attempt to load optional packages
 has_lme4     <- requireNamespace("lme4", quietly = TRUE)
@@ -1856,7 +1856,8 @@ run_pca <- function(df, measure_cols, scale = TRUE) {
 # CLUSTERING HELPER
 # =============================================================================
 
-find_optimal_k <- function(data_matrix, max_k = 10) {
+find_optimal_k <- function(data_matrix, max_k = 10) with_fixed_seed(42, find_optimal_k_body(data_matrix, max_k))
+find_optimal_k_body <- function(data_matrix, max_k = 10) {
   max_k <- min(max_k, nrow(data_matrix) - 1, 15)
   if (max_k < 2) return(list(optimal_k = 2, wss = NULL, sil = NULL))
   wss <- sil <- numeric(max_k); wss[1] <- sil[1] <- NA
@@ -2416,7 +2417,214 @@ stats_writeup_text <- function(r, unit = "", app_version = "", pretty = TRUE,
   paste(c("Statistical analysis", m, "Results", res, if (length(grp)) c("Group summaries", grp)), collapse = "\n\n")
 }
 
+# =============================================================================
+# PROJECT FILE (.cmproj): the data and everything done with it, in one file
+# =============================================================================
+# A project is gzip-compressed JSON: the data table as it stands (after renames
+# and Split Condition), the measurement columns, timepoint labels, units, the
+# colour map, the value of every control on every tab, which analyses had been
+# run and an edited write-up. Analyses are re-run on open from the restored
+# data and settings rather than stored, so a result can never disagree with
+# the data beside it.
+
+# Evaluate with a fixed RNG seed and leave the caller's RNG stream untouched.
+# k-means starts from random centres: seeding makes the phenotypes of a
+# re-opened project (and of any repeated run) the same ones.
+with_fixed_seed <- function(seed, expr) {
+  ge <- globalenv()
+  old <- if (exists(".Random.seed", envir = ge, inherits = FALSE)) get(".Random.seed", envir = ge) else NULL
+  on.exit(if (is.null(old)) { if (exists(".Random.seed", envir = ge, inherits = FALSE)) rm(".Random.seed", envir = ge) }
+          else assign(".Random.seed", old, envir = ge), add = TRUE)
+  set.seed(seed)
+  expr
+}
+
+# A data frame, column by column with its type (and a factor's level order).
+# Numbers are written with as many digits as it takes to read back the very
+# same value: 15, or 17 where the file's own reader shows 15 would round. A
+# re-opened project therefore computes on exactly the numbers that were saved.
+# Columns go in as whole arrays: element-by-element lists made a 300,000-cell
+# project take minutes to save.
+project_number_json <- function(x) {
+  x <- as.numeric(x); s <- rep("null", length(x)); fin <- is.finite(x)
+  if (any(fin)) {
+    v <- x[fin]; s15 <- trimws(formatC(v, digits = 15, format = "g"))
+    back <- tryCatch(as.numeric(jsonlite::fromJSON(paste0("[", paste(s15, collapse = ","), "]"))), error = function(e) NULL)
+    bad <- if (is.null(back) || length(back) != length(v)) rep(TRUE, length(v)) else back != v
+    if (any(bad)) s15[bad] <- trimws(formatC(v[bad], digits = 17, format = "g"))
+    s[fin] <- s15
+  }
+  s[is.nan(x)] <- "\"NaN\""; s[is.infinite(x) & x > 0] <- "\"Inf\""; s[is.infinite(x) & x < 0] <- "\"-Inf\""
+  structure(paste0("[", paste(s, collapse = ","), "]"), class = "json")
+}
+project_frame_to_doc <- function(df) {
+  df <- as.data.frame(df, stringsAsFactors = FALSE)
+  list(nrow = nrow(df), columns = lapply(names(df), function(nm) {
+    x <- df[[nm]]
+    # I() keeps a one-row column an array, not a bare value.
+    if (is.factor(x)) list(name = nm, type = "factor", levels = I(levels(x)), values = I(as.character(x)))
+    else if (is.logical(x)) list(name = nm, type = "logical", values = I(x))
+    else if (is.integer(x)) list(name = nm, type = "integer", values = I(x))
+    else if (is.numeric(x)) list(name = nm, type = "numeric", values = project_number_json(x))
+    else list(name = nm, type = "character", values = I(as.character(x)))
+  }))
+}
+project_doc_to_frame <- function(d) {
+  if (!is.list(d) || !is.list(d$columns) || !length(d$columns)) stop("the data table is missing")
+  n <- suppressWarnings(as.integer(unlist(d$nrow))[1])
+  cols <- list()
+  for (col in d$columns) {
+    nm <- as.character(unlist(col$name))[1]; ty <- as.character(unlist(col$type))[1]
+    if (is.na(nm) || !nzchar(nm)) stop("a column has no name")
+    # JSON null is a missing value; unlist() would drop it and shift the rows.
+    # Numbers stay numbers (through text they would be cut to 15 digits).
+    if (identical(ty, "numeric")) {
+      cols[[nm]] <- vapply(col$values, function(z) {
+        if (is.null(z) || !length(z)) NA_real_ else if (is.numeric(z)) as.numeric(z[[1]]) else suppressWarnings(as.numeric(as.character(z[[1]])))
+      }, numeric(1))
+      next
+    }
+    v <- vapply(col$values, function(z) if (is.null(z) || !length(z)) NA_character_ else as.character(z[[1]]), character(1))
+    cols[[nm]] <- switch(ty %||% "character",
+      integer = suppressWarnings(as.integer(v)),
+      logical = as.logical(v),
+      factor  = { lv <- as.character(unlist(col$levels)); factor(v, levels = if (length(lv)) lv else unique(v[!is.na(v)])) },
+      v)
+  }
+  if (is.na(n)) n <- length(cols[[1]])
+  if (any(lengths(cols) != n)) stop("the columns have different lengths")
+  structure(cols, class = "data.frame", row.names = seq_len(n))
+}
+
+# json_verbatim: the number arrays are already JSON text and go in as they are.
+project_to_json <- function(doc) {
+  jsonlite::toJSON(doc, auto_unbox = TRUE, digits = NA, na = "null", null = "null", pretty = FALSE, json_verbatim = TRUE)
+}
+project_write <- function(doc, file) {
+  txt <- project_to_json(doc)
+  con <- gzfile(file, open = "wb"); on.exit(close(con))
+  writeLines(enc2utf8(as.character(txt)), con, useBytes = TRUE)
+  invisible(file)
+}
+# gzfile() reads compressed and plain files alike, so a project unpacked and
+# edited by hand still opens.
+project_read_text <- function(path) {
+  con <- gzfile(path, open = "rb"); on.exit(close(con))
+  txt <- paste(readLines(con, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
+  Encoding(txt) <- "UTF-8"
+  txt
+}
+# A project: the .cmproj extension, or JSON (plain or gzipped) carrying the key.
+is_project_file <- function(path, name = path) {
+  name <- as.character(name)[1]
+  if (grepl("\\.cmproj$", name, ignore.case = TRUE)) return(TRUE)
+  if (!grepl("\\.json(\\.gz)?$", name, ignore.case = TRUE)) return(FALSE)
+  head <- tryCatch({ con <- gzfile(path, open = "rb"); on.exit(close(con)); readChar(con, 300L, useBytes = TRUE) },
+                   error = function(e) "")
+  isTRUE(grepl("\"cm_project\"", head, fixed = TRUE))
+}
+
+# Read and check a whole project before anything in the app is touched.
+# Returns list(ok = TRUE, doc, data, measures, ...) or list(ok = FALSE, why).
+project_read <- function(path) {
+  bad <- function(why) list(ok = FALSE, why = why)
+  txt <- tryCatch(suppressWarnings(project_read_text(path)), error = function(e) NULL)
+  if (is.null(txt) || !nzchar(txt)) return(bad("the file could not be read"))
+  doc <- tryCatch(jsonlite::fromJSON(txt, simplifyVector = FALSE), error = function(e) NULL)
+  if (!is.list(doc) || is.null(names(doc)) || is.null(doc$cm_project)) return(bad("it is not a CellMorphR project file"))
+  if (!is.list(doc$data) || !is.list(doc$data$frame)) return(bad("it holds no data"))
+  df <- tryCatch(project_doc_to_frame(doc$data$frame), error = function(e) conditionMessage(e))
+  if (is.character(df)) return(bad(paste0("its data table could not be read (", df, ")")))
+  need <- c("Condition", "Time_min", "Replicate")
+  if (!all(need %in% names(df))) return(bad(paste0("its data table lacks ", paste(setdiff(need, names(df)), collapse = ", "))))
+  if (!nrow(df)) return(bad("its data table is empty"))
+  df$Condition <- as.character(df$Condition)
+  df$Time_min  <- suppressWarnings(as.numeric(df$Time_min))
+  if (!is.factor(df$Replicate)) df$Replicate <- as.factor(df$Replicate)
+  measures <- as.character(unlist(doc$data$measure_cols))
+  measures <- measures[measures %in% names(df) & vapply(measures, function(m) is.numeric(df[[m]]), logical(1))]
+  if (!length(measures)) return(bad("it names no numeric measurement column"))
+  s1 <- function(x, d = "") { x <- unlist(x); if (length(x) && !is.na(x[1]) && nzchar(as.character(x[1]))) as.character(x[1]) else d }
+  named_chr <- function(x) {
+    if (!is.list(x) || is.null(names(x))) return(character(0))
+    v <- vapply(x, function(z) if (is.atomic(z) && length(z) == 1 && !is.na(z)) as.character(z) else NA_character_, character(1))
+    v[!is.na(v) & nzchar(names(v))]
+  }
+  inputs <- if (is.list(doc$inputs) && !is.null(names(doc$inputs))) doc$inputs else list()
+  inputs <- inputs[nzchar(names(inputs))]
+  # Each saved value as a plain vector; JSON null (an emptied number box) is NA,
+  # an empty array (nothing ticked) is character(0).
+  inputs <- lapply(inputs, function(v) {
+    if (is.null(v)) return(NA)
+    if (is.list(v)) { if (!length(v)) return(character(0)); v <- lapply(v, function(z) if (is.null(z)) NA else z) }
+    if (!all(vapply(v, function(z) is.atomic(z) && length(z) == 1, logical(1)))) return(NULL)
+    unlist(v, use.names = FALSE)
+  })
+  inputs <- inputs[!vapply(inputs, is.null, logical(1))]
+  inputs <- inputs[vapply(names(inputs), function(id) project_input_restorable(id, inputs[[id]]), logical(1))]
+  cm <- named_chr(doc$colour_map); cm <- cm[grepl("^#[0-9A-Fa-f]{6}$", cm)]
+  flag <- function(x) isTRUE(as.logical(unlist(x))[1])
+  list(ok = TRUE, data = df, measures = measures,
+       source = s1(doc$data$source, ""), time_synthetic = flag(doc$data$time_synthetic),
+       time_labels = named_chr(doc$data$time_labels), units = named_chr(doc$units), colour_map = toupper(cm),
+       inputs = inputs,
+       ran = list(stats = flag(doc$ran$stats), trend = flag(doc$ran$trend),
+                  clustering = flag(doc$ran$clustering), multifeature = flag(doc$ran$multifeature)),
+       writeup = if (flag(doc$writeup$edited)) s1(doc$writeup$text, NA_character_) else NA_character_,
+       saved_at = s1(doc$saved_at, "?"), app_version = s1(doc$app_version, "?"))
+}
+
+# Which input values a project carries. Left out: buttons (a click is not a
+# setting), file pickers, table and plot interaction state, the boxes of
+# dialogs and of the rename and split editors (they are rebuilt from the
+# data), size presets (a restored preset would overwrite the restored width
+# and height), and the three values restored on their own (unit, write-up,
+# project name).
+PROJECT_INPUT_SKIP <- paste(c(
+  "^(file|file_replace|load_session|open_project|open_project_side|load_colour_map|load_figure_style)$",
+  "_(dblclick|click|brush|hover)$",
+  "_(rows_selected|columns_selected|cells_selected|rows_current|rows_all|row_last_clicked|cell_clicked|state|search|search_columns)$",
+  "^map_(cond|time|rep)_col$", "^led_", "^(cond|time)_rename_[0-9]+$", "^split_", "_size_preset$",
+  "^(stat_writeup|measure_unit|project_file_name)$", "^\\."), collapse = "|")
+project_input_restorable <- function(id, value) {
+  if (is.null(id) || is.na(id) || !nzchar(id) || grepl(PROJECT_INPUT_SKIP, id)) return(FALSE)
+  if (inherits(value, "shinyActionButtonValue")) return(FALSE)
+  is.null(value) || (is.atomic(value) && is.null(dim(value)))
+}
+# One input value as it goes into the file: NULL or empty is an empty array.
+project_input_value <- function(v) {
+  if (is.null(v) || !length(v)) return(list())
+  v <- unname(v); attributes(v) <- NULL
+  if (length(v) == 1) v else as.list(v)
+}
+# Is the control already at the saved value? Empty, NA and NULL are the same
+# emptiness; numbers compare as numbers (a slider's 0.6 and a file's 0.6);
+# colours ignore letter case.
+project_values_equal <- function(current, saved) {
+  blank <- function(v) is.null(v) || !length(v) || all(is.na(v)) || (is.character(v) && all(!nzchar(v)))
+  if (blank(current) || blank(saved)) return(blank(current) && blank(saved))
+  if (length(current) != length(saved)) return(FALSE)
+  a <- as.character(current); b <- as.character(saved)
+  na <- suppressWarnings(as.numeric(a)); nb <- suppressWarnings(as.numeric(b))
+  if (!anyNA(na) && !anyNA(nb)) return(isTRUE(all.equal(na, nb, tolerance = 1e-9)))
+  if (is.logical(current) || is.logical(saved)) return(identical(as.logical(a), as.logical(b)))
+  identical(toupper(a), toupper(b)) && (all(grepl("^#[0-9A-Fa-f]{6,8}$", a)) || identical(a, b))
+}
+# A name typed for the saved file: no folder, no extension, nothing a file
+# name cannot hold.
+project_user_stem <- function(x) {
+  x <- trimws(as.character(x %||% "")[1]); if (is.na(x)) return("")
+  x <- sub("\\.(cmproj|json|gz)$", "", x, ignore.case = TRUE)
+  x <- gsub("[\\\\/:*?\"<>|[:cntrl:]]+", "_", x); x <- gsub("^[ ._]+|[ .]+$", "", x)
+  substr(x, 1L, 120L)
+}
+
 # ---- END OF STATISTICAL CORE (tests/helper-cellmorphr.R sources up to here) ----
+
+# Uploads: Shiny's default limit is 5 MB, less than a large single-cell table
+# or the project file that carries one. This is a local app; allow 1 GB unless
+# the user set a limit of their own.
+if (is.null(getOption("shiny.maxRequestSize"))) options(shiny.maxRequestSize = 1024^3)
 # Everything above this marker is plain R with no Shiny reactivity, so the test
 # suite can source it standalone. Keep new statistical helpers above the marker.
 
@@ -2989,7 +3197,7 @@ ui <- page_navbar(
             layout_columns(col_widths = c(4, 4, 4),
               tags$div(class = "hero-card card p-3",
                 tags$h6(icon("upload", style = "color:#4FC3F7;"), " Upload Data"),
-                fileInput("file", NULL, accept = c(".xlsx", ".xls", ".csv", ".tsv"),
+                fileInput("file", NULL, accept = c(".xlsx", ".xls", ".csv", ".tsv", ".cmproj"),
                           placeholder = "Excel or CSV (one or several)", width = "100%", multiple = TRUE),
                 tags$p(class = "small", style = "color:#8888a8;",
                   "Upload .xlsx, .xls, .csv, or .tsv files with columns: ",
@@ -3007,11 +3215,11 @@ ui <- page_navbar(
                   class = "btn-outline-secondary btn-sm w-100 mt-2", icon = icon("flask"))
               ),
               tags$div(class = "hero-card card p-3",
-                tags$h6(icon("folder-open", style = "color:#FFB74D;"), " Resume Session"),
+                tags$h6(icon("folder-open", style = "color:#FFB74D;"), " Open Project"),
                 tags$p(class = "small", style = "color:#9898b8;",
-                  "Resume a previous analysis from a saved .rds session file."),
-                fileInput("load_session", NULL, accept = ".rds",
-                          placeholder = "Load .rds session", width = "100%")
+                  "Carry on where you left off: open a saved project and your data, every setting and the analyses you ran come back. Older .rds session files open too."),
+                fileInput("open_project", NULL, accept = c(".cmproj", ".json", ".rds"),
+                          placeholder = "Open project (.cmproj)", width = "100%")
               )
             )
           ),
@@ -3107,9 +3315,16 @@ ui <- page_navbar(
           tags$hr(),
           uiOutput("color_pickers"),
           tags$hr(),
-          tags$p(tags$strong("Session"), class = "mb-1"),
-          downloadButton("save_session", "Save Session (.rds)", class = "btn-outline-primary btn-sm w-100"),
-          tags$p(class = "small mt-1", style = "color:#8888a8;", "Save data + settings, including every tab's figure text, typography and export size, to resume later."),
+          tags$p(tags$strong("Project"), class = "mb-1"),
+          tags$p(class = "small", style = "color:#8888a8;",
+            "One file holds your data (with renames and splits), every setting on every tab, colours, units and which analyses you ran. ",
+            "Open it later to carry on where you left off: no need to upload the data again."),
+          textInput("project_file_name", NULL, "", width = "100%", placeholder = "Project file name (blank = data name + date)"),
+          downloadButton("save_project", "Save Project (.cmproj)", class = "btn-primary btn-sm w-100"),
+          uiOutput("project_status_ui"),
+          fileInput("open_project_side", NULL, accept = c(".cmproj", ".json", ".rds"),
+                    placeholder = "Open project (.cmproj)", width = "100%"),
+          tags$p(class = "small", style = "color:#8888a8; margin-top:-10px;", "Opening a project replaces the data and settings now on screen."),
           downloadButton("dl_report_xlsx", "Download Report Workbook (.xlsx)", class = "btn-outline-primary btn-sm w-100 mt-1"),
           tags$p(class = "small", style = "color:#8888a8; margin-top:4px;", "Every table in one Excel file: cell metrics for all measurements, replicate and condition summaries, pairwise statistics, thresholds, power plan, colour map and legend drafts, with a README sheet of settings."),
           downloadButton("save_figure_style", "Save Figure Style (.json)", class = "btn-outline-secondary btn-sm w-100 mt-1"),
@@ -3117,7 +3332,7 @@ ui <- page_navbar(
           tags$p(class = "small", style = "color:#8888a8; margin-top:-10px;", "A style file carries the figure settings only (no data), to reuse across datasets."),
           tags$hr(),
           fileInput("file_replace", "Upload New Data",
-            accept = c(".xlsx", ".xls", ".csv", ".tsv"), placeholder = "Replace current data", multiple = TRUE),
+            accept = c(".xlsx", ".xls", ".csv", ".tsv", ".cmproj"), placeholder = "Replace current data", multiple = TRUE),
           actionButton("load_demo_again", "Load Demo Data",
             class = "btn-outline-secondary btn-sm w-100", icon = icon("flask"))
         ),
@@ -3144,7 +3359,7 @@ ui <- page_navbar(
               fileInput("load_colour_map", NULL, accept = c(".csv", ".tsv", ".txt"),
                         placeholder = "Load colour map (CSV: Sample, Hex)", width = "100%"),
               tags$p(class = "small text-muted", style = "font-size:10px; margin-top:-10px;",
-                "Columns Sample and Hex (or Condition / Colour). Hex codes or R colour names. Saved sessions keep these colours too.")
+                "Columns Sample and Hex (or Condition / Colour). Hex codes or R colour names. A saved project keeps these colours too.")
             )
           )
         )
@@ -4113,6 +4328,10 @@ ui <- page_navbar(
 
   # === FOOTER ==================================================================
   nav_spacer(),
+  nav_item(conditionalPanel("output.has_data",
+    downloadLink("save_project_nav", tagList(icon("floppy-disk"), " Save project"), class = "btn btn-sm",
+                 style = "color:#81C784; padding:4px 8px;",
+                 title = "Save the data, every setting and your analyses in one project file (.cmproj)"))),
   nav_item(actionLink("theme_toggle", label = NULL,
     icon = icon("moon"), class = "btn btn-sm",
     style = "color:#FFB74D; font-size:1.1rem; padding:4px 8px;",
@@ -4497,7 +4716,7 @@ server <- function(input, output, session) {
     filename = function() paste0("CellMorphR_report_", format(Sys.Date()), if (has_writexl) ".xlsx" else ".csv"),
     content = report_download)
 
-  # --- Figure settings: collect / apply (Save Session and the .json style file) ---
+  # --- Figure settings: collect / apply (older .rds sessions and the .json style file) ---
   # Every static figure-control input of every tab: typography, labels,
   # annotations, axis range, export size and format. Restored through
   # sendInputMessage, which reaches text, numeric, select, checkbox, slider and
@@ -5001,6 +5220,7 @@ server <- function(input, output, session) {
   }
 
   finalize_load <- function(df, measures, synthetic_time = FALSE) {
+    cancel_restore()   # values still waiting from an opened project belong to that project's data
     time_synthetic(isTRUE(synthetic_time))
     time_label_map(NULL)
     df$Condition <- as.character(df$Condition)
@@ -5068,13 +5288,14 @@ server <- function(input, output, session) {
   })
 
   # File upload (landing page)
-  observeEvent(input$file, { req(input$file); load_data_file(input$file$datapath, input$file$name) })
+  observeEvent(input$file, { req(input$file); if (route_project(input$file)) return(); load_data_file(input$file$datapath, input$file$name) })
 
   # File replace (sidebar, after data loaded)
-  observeEvent(input$file_replace, { req(input$file_replace); load_data_file(input$file_replace$datapath, input$file_replace$name) })
+  observeEvent(input$file_replace, { req(input$file_replace); if (route_project(input$file_replace)) return(); load_data_file(input$file_replace$datapath, input$file_replace$name) })
 
   # --- Generate demo data ---
   generate_demo <- function() {
+    cancel_restore()
     set.seed(42)
     conditions <- c("Uninfected", "+N4"); times <- c(30, 60, 90, 120); reps <- 1:3
     rows <- list()
@@ -5098,35 +5319,176 @@ server <- function(input, output, session) {
   observeEvent(input$load_demo, { generate_demo() })
   observeEvent(input$load_demo_again, { generate_demo() })
 
-  # --- Save session (.rds) ---
-  output$save_session <- downloadHandler(
-    filename = function() paste0("CellMorphR_session_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".rds"),
-    content = function(file) {
-      session_data <- list(
-        data = raw_data(),
-        measure_cols = measure_cols(),
-        settings = list(
-          measure = input$measure,
-          ref_condition = input$ref_condition,
-          data_transform = input$data_transform,
-          measure_units = reactiveValuesToList(measure_units),
-          figure = collect_figure_settings(),
-          colour_map = as.list(cond_colors_raw()),
-          data_source = data_source_name()
-        ),
-        app_version = APP_VERSION,
-        saved_at = Sys.time()
-      )
-      saveRDS(session_data, file)
-      showNotification("Session saved successfully.", type = "message")
-    }
-  )
+  # --- Project file (.cmproj): save everything, open it to carry on -----------
+  # Save writes one file with the data as it stands, every restorable control
+  # on every tab, colours, units, timepoint labels, which analyses had been run
+  # and an edited write-up (see PROJECT FILE in the core). Open reads and checks
+  # the whole file first, then replaces the data and brings the controls back
+  # in rounds: a control whose choices depend on another (the reference group
+  # depends on the grouping columns) can only take its value once that other
+  # one has landed, so values are re-sent until two rounds pass with nothing
+  # left to change. The analyses are then run again from the restored state.
+  project_status  <- reactiveVal(NULL)
+  restore         <- reactiveValues(targets = list(), active = FALSE, rounds = 0L, quiet = 0L, after = NULL, unmatched = character(0))
+  pending_writeup <- reactiveVal(NULL)   # an edited write-up, applied when the statistics have been run again
+  rerun_trend     <- reactiveVal(0L)     # bumped to run the trend test without a click
+  trend_cleared   <- reactiveVal(FALSE)  # TRUE after a project without a trend test was opened
+  trend_event <- reactive({
+    a <- as.integer(input$run_trend %||% 0L); b <- rerun_trend()
+    if (a + b == 0L) NULL else c(a, b)
+  })
+  observeEvent(input$run_trend, trend_cleared(FALSE))
+  trend_was_run <- function() !isTRUE(trend_cleared()) && (as.integer(input$run_trend %||% 0L) + rerun_trend()) > 0L
+  cancel_restore <- function() {
+    restore$targets <- list(); restore$active <- FALSE; restore$after <- NULL; pending_writeup(NULL)
+  }
 
-  # --- Load session (.rds) ---
+  project_file_stem <- function() {
+    own <- project_user_stem(input$project_file_name); if (nzchar(own)) return(own)
+    src <- sub("\\.[A-Za-z0-9]+$", "", basename(as.character(data_source_name() %||% "")[1]))
+    src <- gsub("[^A-Za-z0-9._-]+", "_", src); src <- gsub("^_+|_+$", "", src); if (!nzchar(src)) src <- "CellMorphR"
+    paste0(substr(src, 1L, 60L), "_project_", format(Sys.time(), "%Y%m%d_%H%M%S"))
+  }
+  project_doc <- function() isolate({
+    req(raw_data())
+    vals <- reactiveValuesToList(input)
+    ids <- names(vals)[vapply(names(vals), function(id) project_input_restorable(id, vals[[id]]), logical(1))]
+    inputs <- setNames(lapply(ids, function(id) project_input_value(vals[[id]])), ids)
+    units <- reactiveValuesToList(measure_units)
+    units <- units[vapply(units, function(u) is.character(u) && length(u) == 1 && nzchar(u), logical(1))]
+    colours <- tryCatch(cond_colors_raw(), error = function(e) NULL)
+    tl <- time_label_map()
+    r <- stat_results()
+    lf <- function(x) gsub("\r\n", "\n", trimws(x %||% ""), fixed = TRUE)
+    txt <- input$stat_writeup %||% ""
+    gen <- if (!is.null(r)) tryCatch(writeup_generated(r), error = function(e) "") else ""
+    edited <- !is.null(r) && nzchar(lf(txt)) && !identical(lf(txt), lf(gen))
+    list(cm_project = 1L, app_version = APP_VERSION, saved_at = format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
+         data = list(source = data_source_name() %||% "", frame = project_frame_to_doc(raw_data()),
+                     measure_cols = as.list(measure_cols()), time_synthetic = isTRUE(time_synthetic()),
+                     time_labels = if (length(tl)) as.list(tl) else NULL),
+         units = if (length(units)) units else NULL,
+         colour_map = if (length(colours)) as.list(colours) else NULL,
+         inputs = inputs,
+         ran = list(stats = !is.null(r), trend = trend_was_run(),
+                    clustering = !is.null(cluster_result()), multifeature = !is.null(mf_results())),
+         writeup = list(edited = edited, text = if (edited) txt else NULL))
+  })
+  project_download <- function() downloadHandler(
+    filename = function() paste0(project_file_stem(), ".cmproj"),
+    content = function(file) {
+      doc <- project_doc()
+      project_write(doc, file)
+      project_status(sprintf("Project saved at %s: %s cells, %d settings.", format(Sys.time(), "%H:%M:%S"),
+                             format(doc$data$frame$nrow, big.mark = ","), length(doc$inputs)))
+      showNotification("Project saved. Open it from the start page or the Data tab to carry on where you left off.",
+                       type = "message", duration = 6)
+    })
+  output$save_project     <- project_download()
+  output$save_project_nav <- project_download()   # the navbar link, reachable from every tab
+  output$project_status_ui <- renderUI({
+    st <- project_status(); if (is.null(st)) return(NULL)
+    tags$p(class = "small mt-1", style = "color:#81C784;", icon("circle-check"), " ", st)
+  })
+
+  open_project <- function(path, name = basename(path)) {
+    pr <- tryCatch(project_read(path), error = function(e) list(ok = FALSE, why = conditionMessage(e)))
+    if (!isTRUE(pr$ok)) {
+      showNotification(sprintf("Could not open '%s' as a project: %s. Nothing was changed.", name, pr$why %||% "unknown error"),
+                       type = "error", duration = 12)
+      return(invisible(FALSE))
+    }
+    # The file is good: from here the session is replaced by the project.
+    cancel_restore()
+    pending_raw(NULL); removeModal()
+    stat_results(NULL); cluster_result(NULL); mf_results(NULL); stat_suggestion(NULL); trend_cleared(TRUE)
+    time_synthetic(isTRUE(pr$time_synthetic))
+    time_label_map(if (length(pr$time_labels)) pr$time_labels else NULL)
+    for (k in names(isolate(reactiveValuesToList(measure_units)))) measure_units[[k]] <- ""
+    for (k in names(pr$units)) measure_units[[k]] <- unname(pr$units[k])
+    pending_colour_map(if (length(pr$colour_map)) pr$colour_map else NULL)
+    data_source_name(if (nzchar(pr$source)) pr$source else paste0("project ", name))
+    raw_data(pr$data); measure_cols(pr$measures)
+    pending_writeup(if (!is.na(pr$writeup)) pr$writeup else NULL)
+    restore$targets <- pr$inputs; restore$rounds <- 0L; restore$quiet <- 0L; restore$unmatched <- character(0)
+    restore$after <- function() finish_project_open(pr, name)
+    restore$active <- TRUE
+    nm0 <- project_user_stem(name)
+    updateTextInput(session, "project_file_name",
+                    value = if (grepl("_project_[0-9]{8}_[0-9]{6}( ?[(][0-9]+[)])?$", nm0)) "" else nm0)
+    project_status(sprintf("Opening project '%s' ...", name))
+    invisible(TRUE)
+  }
+
+  # The restore rounds. While active it wakes every 300 ms, compares each saved
+  # value with the control's present value and re-sends the ones that differ.
+  # Afterwards it sleeps, and wakes only when a control that was not on the page
+  # yet (a dialog, a late panel) appears and still has a saved value waiting.
+  observe({
+    if (!isTRUE(restore$active)) {
+      tg <- restore$targets
+      if (length(tg) && any(names(tg) %in% names(input))) {
+        restore$rounds <- 0L; restore$quiet <- 0L; restore$active <- TRUE
+      }
+      return()
+    }
+    invalidateLater(300)
+    isolate({
+      tg <- restore$targets; cur <- reactiveValuesToList(input)
+      bound <- intersect(names(tg), names(cur))
+      differs <- bound[!vapply(bound, function(id) project_values_equal(cur[[id]], tg[[id]]), logical(1))]
+      for (id in differs) session$sendInputMessage(id, list(value = tg[[id]]))
+      restore$rounds <- restore$rounds + 1L
+      restore$quiet  <- if (length(differs)) 0L else restore$quiet + 1L
+      if (restore$quiet >= 2L || restore$rounds >= 20L) {
+        restore$unmatched <- differs
+        restore$targets <- tg[setdiff(names(tg), bound)]
+        restore$active <- FALSE
+        after <- restore$after; restore$after <- NULL
+        if (is.function(after)) after()
+      }
+    })
+  })
+
+  finish_project_open <- function(pr, name) {
+    # Units once more, now that the measurement select has its saved value.
+    for (k in names(pr$units)) measure_units[[k]] <- unname(pr$units[k])
+    m_now <- input$measure
+    if (!is.null(m_now)) {
+      u <- pr$units[m_now]; u <- if (is.na(u)) "" else unname(u)
+      updateSelectizeInput(session, "measure_unit", choices = union(UNIT_CHOICES, u), selected = u)
+    }
+    # Each analysis the project had is run again and then checked for a result:
+    # one that did not come back is named, never passed over in silence.
+    ran <- character(0); failed <- character(0)
+    rerun <- function(label, f, got) {
+      tryCatch(f(), error = function(e) NULL)
+      if (isTRUE(tryCatch(got(), error = function(e) FALSE))) ran <<- c(ran, label) else failed <<- c(failed, label)
+    }
+    if (isTRUE(pr$ran$stats)) rerun("statistics", run_flex_stats, function() !is.null(stat_results()))
+    if (is.null(stat_results())) pending_writeup(NULL)
+    if (isTRUE(pr$ran$clustering)) rerun("phenotype clustering", run_clustering_now, function() !is.null(cluster_result()))
+    if (isTRUE(pr$ran$multifeature)) rerun("multi-feature analysis", run_multifeature_now, function() !is.null(mf_results()))
+    if (isTRUE(pr$ran$trend)) rerun("trend test", function() { trend_cleared(FALSE); rerun_trend(rerun_trend() + 1L) },
+                                    function() is.list(trend_results()))
+    lost <- length(restore$unmatched)
+    waiting <- length(restore$targets)   # controls not on the page now; they take their value when they appear
+    msg <- sprintf("Project '%s' opened (saved %s with v%s): %s cells, %d measurement(s), %d settings restored%s%s.",
+                   name, pr$saved_at, pr$app_version, format(nrow(pr$data), big.mark = ","), length(pr$measures),
+                   length(pr$inputs) - lost - waiting,
+                   paste0(if (length(ran)) paste0("; run again: ", paste(ran, collapse = ", ")) else "",
+                          if (length(failed)) paste0("; could NOT be run again (run it from its tab): ", paste(failed, collapse = ", ")) else ""),
+                   if (lost > 0) sprintf("; %d setting(s) could not be set because their option is not offered now", lost) else "")
+    project_status(msg)
+    showNotification(msg, type = if (lost > 0 || length(failed)) "warning" else "message", duration = if (length(failed)) 20 else 10)
+  }
+
+  # --- Older .rds session files still open ---
   # Settings restore uses ONE permanent observer + a pending reactiveVal so that
   # repeated session loads cannot stack up stale one-shot observers.
   pending_session_settings <- reactiveVal(NULL)
-  observeEvent(measure_cols(), {
+  rds_session_tick <- reactiveVal(0L)   # its own trigger: the same measurement columns as before must not skip the settings
+  observeEvent(rds_session_tick(), {
     s <- pending_session_settings()
     if (is.null(s)) return()
     if (!is.null(s$measure)) updateSelectInput(session, "measure", selected = s$measure)
@@ -5148,28 +5510,50 @@ server <- function(input, output, session) {
     pending_session_settings(NULL)
   }, ignoreInit = TRUE)
 
-  observeEvent(input$load_session, {
-    req(input$load_session)
-    sess <- tryCatch(readRDS(input$load_session$datapath), error = function(e) NULL)
-    if (is.null(sess) || is.null(sess$data)) {
-      showNotification("Failed to load session file. Invalid format.", type = "error"); return()
+  open_rds_session <- function(path, name) {
+    sess <- tryCatch(readRDS(path), error = function(e) NULL)
+    if (!is.list(sess) || !is.data.frame(sess$data) || !all(c("Condition", "Time_min", "Replicate") %in% names(sess$data))) {
+      showNotification(sprintf("Could not open '%s': it is not a CellMorphR session file. Nothing was changed.", name),
+                       type = "error", duration = 10); return(invisible(FALSE))
     }
-    # Restore data
+    cancel_restore()
     df <- sess$data
     df$Condition <- as.character(df$Condition)
     df$Time_min  <- as.numeric(df$Time_min)
     df$Replicate <- as.factor(df$Replicate)
     pending_session_settings(sess$settings)
-    data_source_name(sess$settings$data_source %||% paste0("session file ", basename(input$load_session$name)))
+    data_source_name(sess$settings$data_source %||% paste0("session file ", basename(name)))
     raw_data(df); measure_cols(sess$measure_cols)
-
+    rds_session_tick(rds_session_tick() + 1L)
     saved_time <- if (!is.null(sess$saved_at)) format(sess$saved_at, "%Y-%m-%d %H:%M") else "unknown"
     showNotification(
-      paste0("Session restored (saved ", saved_time, "). ",
-             nrow(df), " cells, ", length(sess$measure_cols), " features."),
-      type = "message", duration = 8
-    )
+      paste0("Session restored (saved ", saved_time, "). ", nrow(df), " cells, ", length(sess$measure_cols),
+             " features. This older .rds format carries the data and figure settings only; save a project to keep everything."),
+      type = "message", duration = 10)
+    invisible(TRUE)
+  }
+  open_saved_file <- function(path, name) {
+    if (grepl("\\.rds$", name, ignore.case = TRUE)) open_rds_session(path, name) else open_project(path, name)
+  }
+  observeEvent(input$open_project, {
+    f <- input$open_project; req(is.data.frame(f), nrow(f) >= 1)
+    open_saved_file(f$datapath[1], f$name[1])
   })
+  observeEvent(input$open_project_side, {
+    f <- input$open_project_side; req(is.data.frame(f), nrow(f) >= 1)
+    open_saved_file(f$datapath[1], f$name[1])
+  })
+  # A project chosen in a data picker opens as a project. TRUE = handled here.
+  route_project <- function(f) {
+    is_p <- mapply(is_project_file, f$datapath, f$name)
+    if (!any(is_p)) return(FALSE)
+    if (nrow(f) > 1) {
+      showNotification("Open a project file on its own, not together with data files. Nothing was changed.",
+                       type = "error", duration = 8)
+      return(TRUE)
+    }
+    open_project(f$datapath[1], f$name[1]); TRUE
+  }
 
   output$measure_selector <- renderUI({
     req(measure_cols())
@@ -6804,7 +7188,7 @@ server <- function(input, output, session) {
   # === STATISTICS TAB ===
   stat_results <- reactiveVal(NULL)
 
-  observeEvent(input$run_stats, {
+  run_flex_stats <- function() {
     req(flexible_rep_summ(), input$stat_summary)
     rs_flex <- flexible_rep_summ()
     yvar <- input$stat_summary %||% "median_val"
@@ -6981,7 +7365,8 @@ server <- function(input, output, session) {
 
     stat_results(results)
     showNotification("Flexible statistics complete. Pairwise tests used biological replicate summaries, not raw cells.", type = "message")
-  })
+  }
+  observeEvent(input$run_stats, run_flex_stats())
 
   # One report body, printed on screen and written to the downloaded .txt, so the
   # two cannot drift apart.
@@ -7105,7 +7490,7 @@ server <- function(input, output, session) {
       choices = cand, selected = intersect(c("Time_min"), cand), multiple = TRUE)
   })
 
-  trend_results <- eventReactive(input$run_trend, {
+  trend_results_raw <- eventReactive(trend_event(), {
     req(transformed_data(), input$measure, input$trend_predictor)
     df <- transformed_data()
     m <- input$stat_measure %||% input$measure
@@ -7159,6 +7544,8 @@ server <- function(input, output, session) {
     out$Significance <- make_significance_label(out$p_adj)
     list(table = out, rs = rs, pred = pred, measure = m, yvar = yvar)
   })
+  # A project opened without a trend test must not show the previous data's.
+  trend_results <- reactive({ req(!isTRUE(trend_cleared())); trend_results_raw() })
 
   trend_plot_obj <- reactive({
     req(trend_results())
@@ -7284,7 +7671,10 @@ server <- function(input, output, session) {
   }
   observeEvent(stat_results(), {
     r <- stat_results(); req(r)
-    updateTextAreaInput(session, "stat_writeup", value = writeup_generated(r))
+    # An opened project's edited write-up comes back once, after its statistics
+    # have been run again; any later run writes a fresh draft.
+    saved <- pending_writeup(); pending_writeup(NULL)
+    updateTextAreaInput(session, "stat_writeup", value = if (!is.null(saved)) saved else writeup_generated(r))
   })
   observeEvent(input$stat_writeup_regen, {
     r <- stat_results()
@@ -7670,14 +8060,14 @@ server <- function(input, output, session) {
 
   # === PHENOTYPES (CLUSTERING) TAB ===
   cluster_result <- reactiveVal(NULL)
-  observeEvent(input$run_clustering, {
+  run_clustering_now <- function() {
     req(pca_result()); res <- pca_result(); req(res$ok)
     if (isTRUE(input$clust_on_pca)) { n_pcs <- min(input$clust_n_pcs, ncol(res$pca$x)); cdata <- res$pca$x[, 1:n_pcs, drop = FALSE]
     } else cdata <- scale(res$df[res$features_used])
     if (input$clust_k_method == "manual") { k <- input$clust_k; ki <- NULL
     } else { withProgress(message = "Finding optimal k...", value = 0.3, { ki <- find_optimal_k(cdata, max_k = 10) }); k <- ki$optimal_k }
     withProgress(message = paste("Clustering k =", k, "..."), value = 0.7, {
-      if (input$clust_method == "kmeans") { km <- tryCatch(kmeans(cdata, centers = k, nstart = 25, iter.max = 100), error = function(e) NULL)
+      if (input$clust_method == "kmeans") { km <- tryCatch(with_fixed_seed(42, kmeans(cdata, centers = k, nstart = 25, iter.max = 100)), error = function(e) NULL)
         if (!is.null(km)) clusters <- km$cluster else { showNotification("K-means failed.", type = "error"); return() }
       } else { hc <- tryCatch({ d <- dist(cdata); hclust(d, method = "ward.D2") }, error = function(e) NULL)
         if (!is.null(hc)) clusters <- cutree(hc, k = k) else { showNotification("hclust failed.", type = "error"); return() } }
@@ -7686,7 +8076,8 @@ server <- function(input, output, session) {
     ps <- as.data.frame(res$pca$x[, 1:min(2, ncol(res$pca$x))]); df_out$PC1 <- ps$PC1; df_out$PC2 <- ps$PC2
     cluster_result(list(df = df_out, k = k, k_info = ki, features_used = res$features_used, var_explained = res$var_explained))
     showNotification(paste(k, "phenotypes identified."), type = "message")
-  })
+  }
+  observeEvent(input$run_clustering, run_clustering_now())
 
   # Phenotype clusters use the colourblind-safe default palette, the same in the
   # composition figure and the morphospace-by-phenotype figure.
@@ -7783,7 +8174,7 @@ server <- function(input, output, session) {
   # === MULTI-FEATURE SUMMARY TAB ===
   mf_results <- reactiveVal(NULL)
 
-  observeEvent(input$run_multifeature, {
+  run_multifeature_now <- function() {
     req(transformed_data(), measure_cols(), input$ref_condition)
     df <- transformed_data()
     mcols <- if (!is.null(input$mf_features)) input$mf_features else measure_cols()
@@ -7801,7 +8192,8 @@ server <- function(input, output, session) {
     })
     mf_results(list(results = do.call(rbind, results_list), divergence = do.call(rbind, div_list)))
     showNotification("Multi-feature analysis complete.", type = "message")
-  })
+  }
+  observeEvent(input$run_multifeature, run_multifeature_now())
 
   mf_heatmap_obj <- reactive({
     req(mf_results()); res <- mf_results()$results; req(nrow(res) > 0)
@@ -8807,6 +9199,17 @@ server <- function(input, output, session) {
       }
       print(doc, target = file)
     })
+
+  # Controls built by the server are normally drawn only when their tab is
+  # first shown. A project restores controls on tabs nobody has opened yet and
+  # then runs the analyses that read them (the Statistics grouping columns and
+  # reference group, the feature lists), so these are drawn straight away.
+  for (ui_id in c("color_pickers", "dist_sample_filter_ui", "dist_time_filter_ui", "dist_rep_shape_ui", "dist_batch_ui",
+                  "traj_batch_ui", "frac_batch_ui", "pca_exclude_features_ui", "trend_predictor_ui", "trend_strata_ui",
+                  "stat_measure_ui", "stat_group_cols_ui", "stat_reference_ui", "es_batch_ui", "mf_feature_selector",
+                  "mf_radar_time_ui", "cm_measure_ui", "cm_scatter_features", "cm_radar_time_ui", "pub_batch_ui",
+                  "script_measure_ui", "script_group_ui", "script_trend_pred_ui"))
+    tryCatch(outputOptions(output, ui_id, suspendWhenHidden = FALSE), error = function(e) NULL)
 }
 
 # =============================================================================

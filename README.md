@@ -22,7 +22,7 @@ Prefer the terminal? `Rscript launcher.R` (Windows) or `Rscript run_app.R` (macO
 
 | Version | App file | Status |
 |---------|----------|--------|
-| **3.12.1** (current) | `CellMorphR_v3.R` | Maintained. On-screen figures drawn at export size (fit to panel), underscores shown as spaces, editable journal-style statistics write-up (.txt/.docx), figure statistics download, Statistics analysis workbook (every result table, one sheet each) with descriptive, pairwise and report downloads, Legend key on every figure (secondary figures included), format-aware Trend/Power/EMM downloads, Batch figure export (measurements x formats), 12 tabs including a Legend tab, report workbook, unit picker, legend draft with display choices, sample colour map (hex table, CSV export/import), legend key (standalone, text starter, on-figure) for every figure, 11 analysis tabs, SuperPlot options, fraction-of-cells-beyond-threshold analysis, replicate power planner, baseline-normalised trajectories, colourblind-safe default palette with colour-vision preview, per-measurement axis units, SD/SEM/95% CI error bars, plot-data CSV export, multi-file import, click-to-edit figure text, editable PDF/SVG/PowerPoint export, dose-response trend test, anti-pseudoreplication statistics throughout. **The global models were corrected in 3.2.0 — p-values and effect sizes from 3.1.2 and earlier are not comparable. See CHANGELOG.md.** |
+| **3.13.0** (current) | `CellMorphR_v3.R` | Maintained. Project file (.cmproj): save the data, every setting and your analyses in one file and open it to carry on. On-screen figures drawn at export size (fit to panel), underscores shown as spaces, editable journal-style statistics write-up (.txt/.docx), figure statistics download, Statistics analysis workbook (every result table, one sheet each) with descriptive, pairwise and report downloads, Legend key on every figure (secondary figures included), format-aware Trend/Power/EMM downloads, Batch figure export (measurements x formats), 12 tabs including a Legend tab, report workbook, unit picker, legend draft with display choices, sample colour map (hex table, CSV export/import), legend key (standalone, text starter, on-figure) for every figure, 11 analysis tabs, SuperPlot options, fraction-of-cells-beyond-threshold analysis, replicate power planner, baseline-normalised trajectories, colourblind-safe default palette with colour-vision preview, per-measurement axis units, SD/SEM/95% CI error bars, plot-data CSV export, multi-file import, click-to-edit figure text, editable PDF/SVG/PowerPoint export, dose-response trend test, anti-pseudoreplication statistics throughout. **The global models were corrected in 3.2.0 — p-values and effect sizes from 3.1.2 and earlier are not comparable. See CHANGELOG.md.** |
 | 1.0.0 | `archive/CellMorphR_v1.0.R` | Archived and unmaintained - see [archive/README.md](archive/README.md). |
 
 Every release is downloadable from the [Releases page](https://github.com/mbaffour/CellMorphR/releases).
@@ -340,7 +340,7 @@ The sidebar controls everything downstream:
 | **Several files at once** | Select multiple CSV/Excel files (one per image, dish or condition); they are stacked with a `Source_File` column you can map to Condition or Replicate |
 | **Rename samples** | Edit condition names and timepoint labels (see Editing figures below) |
 | **Split Condition into factors** | Turn `pSJExD_gp75_100nM` into a `Condition_Base` plus a numeric `Dose_nM` column, enabling factorial grouping and the trend test |
-| **Save / Resume session** | Write an `.rds` you can reload later; it now carries every tab's figure text, annotations, typography and export size |
+| **Save / Open Project** | One `.cmproj` file with the data, every setting on every tab, colours, units and the analyses you ran; open it to carry on where you left off (see *Project file* below). Older `.rds` sessions still open |
 | **Download Report Workbook** | One `.xlsx` with a README of settings, cell metrics for every measurement, replicate and condition summaries, pairwise statistics, thresholds, power plan, colour map and legend drafts |
 | **Save / Load figure style** | A `.json` of the figure settings alone, to reuse one look across datasets |
 
@@ -521,7 +521,7 @@ export size** renders the on-screen figure at exactly the export dimensions,
 through the same code path as the download, so what you see is what the PDF
 will be. A **transparent background** option covers PNG, PDF, SVG and EPS.
 
-All of these settings are stored in a saved session, and **Save Figure Style
+All of these settings are stored in a saved project, and **Save Figure Style
 (.json)** on the Data tab writes them alone so one look can be loaded onto
 another dataset.
 
@@ -550,6 +550,29 @@ trend, EMM and power) has the same three things folded under its plot as a
   trend) say so and still get a draft.
 
 The PPTX panel deck includes a legend-key slide.
+
+### Project file: save your progress and resume
+
+**Save Project** (Data tab, or the **Save project** link in the navigation bar)
+writes one `.cmproj` file holding:
+
+- the data as it stands, with sample renames and Split Condition applied,
+- timepoint labels, units and sample colours,
+- every control on every tab: plot types, sample and timepoint filters,
+  thresholds, the Statistics setup, figure text, typography, export sizes,
+- which analyses you had run, and your edited statistics write-up.
+
+**Open Project** (start page, Data tab, or drop the file in a data picker)
+brings all of it back; the data does not have to be uploaded again. Flexible
+Statistics, the trend test, phenotype clustering and the multi-feature
+analysis are run again from the restored data and settings rather than read
+from the file, so results always match the data shown. k-means uses a fixed
+seed, so phenotypes are the same after re-opening. A file that is not a
+usable project is refused and nothing is changed. Opening a project replaces
+the data and settings on screen, so save first if you want to keep them.
+
+The file is gzip-compressed JSON (rename to `.json.gz` to read it). Older
+`.rds` session files still open, with the data and figure settings they hold.
 
 ### Statistics write-up
 
@@ -594,7 +617,7 @@ as one ZIP, with all your edits applied to each.
 | **PPTX (editable)** | PowerPoint where text and shapes stay editable (ungroup the graphic) |
 | **PNG**, **TIFF** | Raster; TIFF is LZW-compressed for journal submission |
 | **CSV / TXT** | Statistics tables, cell metrics, multi-feature results |
-| **RDS** | Session file to resume the analysis later |
+| **CMPROJ** | Project file: data, settings and analyses, to resume later |
 
 Set width, height and DPI per tab before exporting; what you see on screen is
 exactly what is written to the file.
